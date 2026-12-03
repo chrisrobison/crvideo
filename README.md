@@ -18,6 +18,80 @@ Shadow DOM custom elements (no bundler, no framework, no npm
 dependencies). Point any PHP-capable web server at the repo root and
 it runs.
 
+## Status and verification
+
+*Added during a documentation review. The rest of this README is unchanged.*
+
+- **Status:** working prototype. Source reviewed; no production deployment, audience or reliability data has been checked.
+- **Verified by running (PHP 8.2.35 CLI, Node v22.22.0, Linux):** all six test suites listed under [Testing](#testing) passed (see [Tests](#tests)), and the guide, channel page, finder and admin schedule view render from a local `php -S` server (see [Screenshots](#screenshots)).
+- **Not verified:** actual video playback (the browser was run with outside network access blocked, so YouTube, Internet Archive and Drive media could not load), network imports, the AI announcer with a real writer/TTS, and the README's statement that USTV "is still live". No deployment was checked.
+- **No access control on admin endpoints, by design.** `admin_require_auth()` in `server/lib/AdminSupport.php` is intentionally empty and `docs/admin-ui.md` documents that the admin endpoints have no login or API key. Do not expose `scheduler/` or `server/*-admin.php` to the internet; bind any local server to `127.0.0.1`.
+- **No license file** is present in the repository.
+
+## Screenshots
+
+Captured with headless Chromium from this repository served locally with `php -S 127.0.0.1:8844`, with all requests to other hosts blocked. Because of that, remote thumbnails and video do not appear and some preview tiles show their "signal lost" / loading states; these are the real states of the app in that setup. The sparse checkout used for the capture omitted large media under `media/video/`, `media/ui/` and `media/music/`.
+
+![CURTV channel guide at /channels/: a cable-style grid with the live preview tile, now-airing details and a time-grid of programs per channel](docs/screenshots/curtv-channel-guide.png)
+
+![CURTV channel page at /channels/channel.html?ch=science: channel tabs, live preview tile in a loading state, now-playing details and the day lineup](docs/screenshots/curtv-channel-page-science.png)
+
+![CURTV Finder at /channels/browse.html: poster grid of the 74 shows with search, channel and airing filters](docs/screenshots/curtv-browse-finder.png)
+
+![CURTV Admin at /scheduler/ showing the Broadcast Schedule view for the Comedy Club channel, reached with no login](docs/screenshots/curtv-admin-schedule.png)
+
+## Architecture
+
+Schedule files are the contract: `channels/publish.php` compiles each channel's recurring `programming.json` into a flat, absolute-timestamp `schedule.json`, and the browser works out what is airing from the wall clock, so there is no server-side playback state.
+
+```mermaid
+flowchart LR
+  P[programming.json + catalog.json] --> C[channels/publish.php compiler]
+  I[ia-import / youtube-import] -- candidate episodes --> A[CURTV Admin: approve]
+  A --> P
+  C --> S[schedule.json]
+  S --> B[broadcast.js: timeline, EPG, clock-skew and drift correction]
+  B --> V[cr-channel-player + guide]
+  V --> H[HTML5 adapter: Internet Archive files]
+  V --> Y[YouTube IFrame adapter]
+```
+
+This diagram was drawn for this review from the source layout (`channels/broadcast.js`, `channels/player-adapters.js`, `channels/player-view.js`, `channels/publish.php`, `ia-import/`, `youtube-import/`, `scheduler/`); the project's catalog entry did not include one.
+
+## Quick start (as tested)
+
+Commands that were actually run, from a checkout of this repo:
+
+```sh
+php -S 127.0.0.1:8844     # PHP 8.2.35 CLI
+```
+
+Then `http://127.0.0.1:8844/channels/`, `/channels/channel.html?ch=science`, `/channels/browse.html` and `/scheduler/` loaded and rendered. The `php -S localhost:8080` form in [Quick start](#quick-start) below was not run (the port differs, nothing else), and live playback needs outside network access, which was not tested.
+
+## Tests
+
+The commands in [Testing](#testing) below were run in a checkout of this repository with these results:
+
+| Command | Result |
+|---|---|
+| `php channels/publish/tests/run-tests.php` | 158 passed, 0 failed |
+| `php server/tests/run-tests.php` | 157 passed, 0 failed |
+| `php ia-import/tests/run-tests.php` | 88 passed, 0 failed |
+| `php youtube-import/tests/run-tests.php` | 56 passed, 0 failed |
+| `php channels/announcer/tests/run-tests.php` | 51 passed, 0 failed |
+| `cd channels && node --test "tests/*.test.js"` | 236 passed, 0 failed |
+
+That is 510 PHP and 236 Node tests. These tests do not cover browser playback.
+
+## Limitations
+
+- Admin/editorial endpoints (series, channel, announcer, explorer) have no authentication by explicit design; they must not be internet-exposed.
+- Synchronisation is clock-based, not server-coordinated: skew above 2 s is corrected from the HTTP `Date` header only (1 s resolution), and drift tolerance is 3 s.
+- Playback relies on third-party providers (YouTube embeds, Internet Archive, a Drive cache); content rights and availability are outside this repo's control.
+- The repo carries about 100 MB of media (background MP4s, music), 28 MB of series metadata and multi-MB generated schedule files, so a full clone is large (about 280 MB including history as measured for the catalog review).
+- No viewer-side telemetry, CDN, adaptive streaming or DRM: this is a scheduler and player, not a delivery network.
+- No production deployment, audience or reliability data was verified.
+
 ## Two generations, one repo
 
 - **The channel guide (`channels/`)** -- the current, actively developed
