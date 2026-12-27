@@ -57,7 +57,7 @@ final class Studio
     public static function addVideo(array $user, array $body): array
     {
         $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'media.edit');
-        $episode = self::episode($user, $body);
+        $episode = self::episode($user, $body, $channel);
         self::append($user, $channel, [$episode]);
         return ['id' => $episode['id']];
     }
@@ -73,7 +73,7 @@ final class Studio
         $episodes = [];
         foreach (array_values($videos) as $i => $video) {
             try {
-                $episodes[] = self::episode($user, is_array($video) ? $video : []);
+                $episodes[] = self::episode($user, is_array($video) ? $video : [], $channel);
             } catch (ApiError $e) {
                 throw new ApiError('Entry ' . ($i + 1) . ': ' . $e->getMessage(), $e->status);
             }
@@ -156,11 +156,23 @@ final class Studio
         return $value;
     }
 
-    private static function episode(array $user, array $body): array
+    private static function episode(array $user, array $body, array $channel): array
     {
         $title = Input::string($body, 'title', 300);
-        $url = Input::httpUrl(Input::string($body, 'url', 1000));
-        $duration = self::duration($body['duration'] ?? null);
+        $asset = null;
+        if (isset($body['asset'])) { // a file uploaded to managed storage
+            $asset = is_string($body['asset'])
+                ? Db::one("SELECT * FROM media_assets WHERE public_id = ? AND org_id = ? AND status = 'ready' AND parent_id IS NULL", [$body['asset'], $channel['org_id']])
+                : null;
+            if ($asset === null) {
+                throw new ApiError('That file is not ready to use.', 404);
+            }
+            $url = "cloud://{$asset['public_id']}.{$asset['extension']}";
+            $duration = self::duration($body['duration'] ?? $asset['duration']);
+        } else {
+            $url = Input::httpUrl(Input::string($body, 'url', 1000));
+            $duration = self::duration($body['duration'] ?? null);
+        }
         $rights = $body['rights_status'] ?? '';
         if (!in_array($rights, self::RIGHTS, true) || ($body['rights_attested'] ?? null) !== true) {
             throw new ApiError('Choose the rights basis and confirm you may broadcast this video.');
@@ -171,7 +183,8 @@ final class Studio
             'kind' => self::kind($body['kind'] ?? 'program'),
             'tags' => self::tags($body['tags'] ?? []),
             'status' => 'approved', // the broadcaster's editorial decision; platform review is separate
-            'source' => Providers::source($url, ($body['live'] ?? false) === true),
+            'source' => $asset !== null ? ['provider' => 'html5', 'url' => $url, 'asset_id' => $asset['public_id']]
+                : Providers::source($url, ($body['live'] ?? false) === true),
             'rights' => ['status' => $rights, 'notes' => Input::string($body, 'rights_notes', 1000, false)],
             'provenance' => [
                 'source_url' => $url,

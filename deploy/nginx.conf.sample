@@ -14,7 +14,7 @@ server {
     location ~* (?<!schedule\.json)\.bak$ { return 404; }
     location ~* ^/server/(service-account\.json|publish-secret\.php)$ { return 404; }
 
-    # PATH_INFO is required by view.php.
+    # PATH_INFO is required by view.php and media.php.
     location ~ \.php(/|$) {
         fastcgi_split_path_info ^(.+\.php)(/.*)$;
         if (!-f $document_root$fastcgi_script_name) { return 404; }

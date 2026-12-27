@@ -10,6 +10,8 @@ require __DIR__ . '/../app/bootstrap.php';
 $jobs = [
     'scheduled publishes' => static fn (): int => Studio::runDuePublishes(),
     'billing reconciliation' => static fn (): int => Billing::reconcile(),
+    'upload inspection' => static fn (): int => Storage::inspect(),
+    'expired uploads' => static fn (): int => Storage::expire(),
 ];
 $failed = false;
 foreach ($jobs as $name => $job) {

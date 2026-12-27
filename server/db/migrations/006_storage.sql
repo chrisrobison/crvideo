@@ -1,0 +1,29 @@
+ALTER TABLE organizations ADD COLUMN storage_plan VARCHAR(20) NOT NULL DEFAULT 'none';
+
+ALTER TABLE org_billing ADD COLUMN kind VARCHAR(10) NOT NULL DEFAULT 'plan' AFTER org_id;
+
+ALTER TABLE org_billing DROP PRIMARY KEY, ADD PRIMARY KEY (org_id, kind);
+
+CREATE TABLE media_assets (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  public_id CHAR(32) NOT NULL UNIQUE,
+  org_id BIGINT UNSIGNED NOT NULL,
+  parent_id BIGINT UNSIGNED NULL,
+  kind VARCHAR(12) NOT NULL,
+  filename VARCHAR(200) NOT NULL,
+  extension VARCHAR(5) NOT NULL,
+  content_type VARCHAR(100) NOT NULL,
+  declared_bytes BIGINT UNSIGNED NOT NULL,
+  bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  status VARCHAR(14) NOT NULL,
+  problem VARCHAR(200) NULL,
+  upload_id VARCHAR(1024) NULL,
+  duration INT UNSIGNED NULL,
+  width SMALLINT UNSIGNED NULL,
+  height SMALLINT UNSIGNED NULL,
+  codecs VARCHAR(80) NULL,
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT NULL,
+  KEY org_status (org_id, status),
+  FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

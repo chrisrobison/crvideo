@@ -8,7 +8,7 @@ Http::api(
     static function (string $action): array {
         $user = Auth::requireUser();
         return match ($action) {
-            'status' => Billing::status($user, $_GET['org_id'] ?? null),
+            'status' => Billing::status($user, $_GET['org_id'] ?? null, $_GET['kind'] ?? 'plan'),
             default => throw new ApiError('Unknown action.', 404),
         };
     },

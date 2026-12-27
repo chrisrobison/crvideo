@@ -49,6 +49,14 @@ try {
     if ($data === null) {
         Http::json(404, ['error' => 'Not found.']);
     }
+    // Managed files are stored as "cloud://<id>.<ext>"; hand out a gateway URL
+    // carrying the same key, so media access follows the channel's visibility.
+    $base = rtrim((string) Config::get('CRVIDEO_BASE_URL'), '/') . '/media.php/' . $parts[0] . '/';
+    array_walk_recursive($data, static function (&$value) use ($base): void {
+        if (is_string($value) && str_starts_with($value, 'cloud://')) {
+            $value = $base . substr($value, 8);
+        }
+    });
     Http::json(200, $data);
 } catch (ApiError $e) {
     Http::json($e->status, ['error' => $e->getMessage()]);

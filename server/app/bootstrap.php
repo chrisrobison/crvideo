@@ -18,3 +18,5 @@ require_once __DIR__ . '/ScheduleCheck.php';
 require_once __DIR__ . '/Branding.php';
 require_once __DIR__ . '/SquareClient.php';
 require_once __DIR__ . '/Billing.php';
+require_once __DIR__ . '/S3.php';
+require_once __DIR__ . '/Storage.php';

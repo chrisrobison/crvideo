@@ -33,6 +33,17 @@ $env = [
     'CRVIDEO_SQUARE_WEBHOOK_SIGNATURE_KEY' => 'test-signature-key',
     'FAKE_SQUARE_STATE' => "$tmp/square.json",
 ];
+// Storage tests run against a real S3 server: MinIO, named by CRVIDEO_TEST_MINIO.
+$minio = getenv('CRVIDEO_TEST_MINIO') ?: '';
+if ($minio !== '') {
+    $env += [
+        'CRVIDEO_R2_ENDPOINT' => 'http://127.0.0.1:' . ($port + 2),
+        'CRVIDEO_R2_BUCKET' => 'curtv-test',
+        'CRVIDEO_R2_ACCESS_KEY_ID' => 'testaccess',
+        'CRVIDEO_R2_SECRET_ACCESS_KEY' => 'testsecret123',
+        'CRVIDEO_R2_REGION' => 'us-east-1',
+    ];
+}
 foreach ($env as $k => $v) {
     putenv("$k=$v");
 }
@@ -63,6 +74,19 @@ $square = proc_open(
     $repo,
     $env,
 );
+if ($minio !== '') {
+    mkdir("$tmp/s3");
+    $s3Server = proc_open(
+        [$minio, 'server', "$tmp/s3", '--address', '127.0.0.1:' . ($port + 2), '--console-address', '127.0.0.1:' . ($port + 3)],
+        [1 => ['file', "$tmp/minio.log", 'w'], 2 => ['file', "$tmp/minio.log", 'a']],
+        $s3Pipes,
+        $repo,
+        ['MINIO_UPDATE' => 'off', 'MINIO_ROOT_USER' => 'testaccess', 'MINIO_ROOT_PASSWORD' => 'testsecret123', 'PATH' => (string) getenv('PATH'), 'HOME' => $tmp],
+    );
+    register_shutdown_function(static function () use (&$s3Server): void {
+        proc_terminate($s3Server, 9);
+    });
+}
 register_shutdown_function(static function () use (&$square): void {
     proc_terminate($square);
 });
@@ -772,6 +796,135 @@ $tests['square: a failed payment has a grace period, deletes nothing, and overri
     Billing::reconcile();
     check(plan_of($a) === 'personal', 'override expired');
 };
+
+$tests['S3 request signing matches the published AWS example'] = static function (): void {
+    $s3 = new S3('https://s3.amazonaws.com', 'examplebucket', 'AKIAIOSFODNN7EXAMPLE', 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'us-east-1', true);
+    $url = $s3->presign('GET', 'test.txt', 86400, [], [], 1369353600);
+    check(str_ends_with($url, 'aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404'), $url);
+};
+
+/** PUT as a browser would, straight to the bucket. Returns [status, etag]. */
+function bucket_put(string $url, string $body, ?string $type = null): array
+{
+    $ch = curl_init($url);
+    $etag = null;
+    curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => 'PUT', CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => [$type === null ? 'Content-Type:' : "Content-Type: $type", 'Expect:'],
+        CURLOPT_HEADERFUNCTION => static function ($ch, $line) use (&$etag) {
+            if (stripos($line, 'etag:') === 0) {
+                $etag = trim(substr($line, 5));
+            }
+            return strlen($line);
+        }]);
+    curl_exec($ch);
+    return [curl_getinfo($ch, CURLINFO_RESPONSE_CODE), $etag];
+}
+
+function storage(array $b, string $action, array $data = []): array
+{
+    return $b['c']->post('/api/storage.php', ['action' => $action] + $data + ['org_id' => $b['org']]);
+}
+
+function video_bytes(string $codec = 'libvpx'): string
+{
+    $file = sys_get_temp_dir() . '/curtv-clip-' . bin2hex(random_bytes(4)) . '.webm';
+    exec('ffmpeg -y -loglevel error -f lavfi -i testsrc=size=160x90:rate=10 -t 12 -c:v ' . $codec . ' -b:v 60k ' . escapeshellarg($file));
+    $bytes = (string) file_get_contents($file);
+    unlink($file);
+    return $bytes;
+}
+
+if (getenv('CRVIDEO_R2_ENDPOINT')) {
+    $tests['managed uploads go to the bucket, are verified, inspected, delivered and counted'] = static function (): void {
+        for ($i = 0; $i < 100 && S3::fromConfig()->send('PUT', '')['status'] >= 500; $i++) {
+            usleep(100000);
+        }
+        $a = on_air();
+        expect(403, storage($a, 'begin', ['filename' => 'a.webm', 'size' => 1000]), 'no storage plan');
+        $orgId = (int) Db::one('SELECT id FROM organizations WHERE public_id = ?', [$a['org']])['id'];
+        Billing::override($orgId, 'storage_100', null, 'test');
+        $bytes = video_bytes();
+        expect(400, storage($a, 'begin', ['filename' => 'a.exe', 'size' => 10]), 'type');
+        $up = expect(200, storage($a, 'begin', ['filename' => 'clip.webm', 'size' => strlen($bytes)]), 'begin');
+        expect(409, storage($a, 'complete', ['asset' => $up['asset']]), 'nothing there yet');
+        check(bucket_put($up['url'], $bytes . 'extra', $up['content_type'])[0] === 403, 'a larger file than announced is refused by the bucket');
+        check(bucket_put($up['url'], $bytes, $up['content_type'])[0] === 200, 'upload');
+        $b = broadcaster();
+        expect(404, storage($b, 'complete', ['asset' => $up['asset']]), 'cross-tenant complete');
+        expect(404, storage($b, 'delete', ['asset' => $up['asset']]), 'cross-tenant delete');
+        expect(200, storage($a, 'complete', ['asset' => $up['asset']]), 'complete');
+        expect(404, studio($a, 'add_video', ['asset' => $up['asset'], 'title' => 'Early', 'rights_status' => 'own_work', 'rights_attested' => true]), 'not before inspection');
+        check(Storage::inspect() === 1, 'inspected');
+        $d = expect(200, $a['c']->get("/api/storage.php?action=dashboard&org_id={$a['org']}"), 'dashboard');
+        check($d['files'][0]['status'] === 'ready' && $d['files'][0]['duration'] === 12 && $d['files'][0]['width'] === 160, json_encode($d['files']));
+        check($d['used'] > strlen($bytes) && isset($d['by_kind']['thumbnail']), 'thumbnail counted');
+
+        expect(404, studio($b, 'add_video', ['asset' => $up['asset'], 'title' => 'Stolen', 'rights_status' => 'own_work', 'rights_attested' => true]), 'another tenant cannot use it');
+        expect(200, studio($a, 'add_video', ['asset' => $up['asset'], 'title' => 'Cloud clip', 'rights_status' => 'own_work', 'rights_attested' => true]), 'add');
+        expect(200, studio($a, 'publish'), 'publish');
+        visibility($a, 'unlisted');
+        $items = expect(200, view(client(), $a['share']), 'schedule')['blocks'][0]['items'];
+        $media = $items[1]['media_url'];
+        check(str_contains($media, "/media.php/{$a['share']}/{$up['asset']}.webm"), $media);
+        $redirect = file_get_contents($media, false, stream_context_create(['http' => ['follow_location' => 0, 'ignore_errors' => true]]));
+        $location = current(array_filter($http_response_header, static fn ($h) => stripos($h, 'location:') === 0));
+        check($location !== false && str_contains($location, 'X-Amz-Signature'), 'redirects to a signed URL');
+        $signed = trim(substr($location, 9));
+        $head = file_get_contents($signed, false, stream_context_create(['http' => ['header' => 'Range: bytes=0-3', 'ignore_errors' => true]]));
+        check(str_contains($http_response_header[0], '206') && $head === substr($bytes, 0, 4), 'range request served by the bucket');
+        check(file_get_contents(strtok($signed, '?'), false, stream_context_create(['http' => ['ignore_errors' => true]])) !== $bytes, 'objects are not public');
+
+        visibility($a, 'private');
+        expect(404, client()->get(parse_url($media, PHP_URL_PATH)), 'private again: the media link stops working');
+        expect(409, storage($a, 'delete', ['asset' => $up['asset']]), 'in use');
+        expect(200, storage($a, 'delete', ['asset' => $up['asset'], 'force' => true]), 'delete');
+        check(expect(200, $a['c']->get("/api/storage.php?action=dashboard&org_id={$a['org']}"), 'd')['used'] === 0, 'released');
+    };
+
+    $tests['storage quota cannot be exceeded by parallel reservations; multipart, bad files and reconciliation'] = static function (): void {
+        $a = broadcaster();
+        $orgId = (int) Db::one('SELECT id FROM organizations WHERE public_id = ?', [$a['org']])['id'];
+        Billing::override($orgId, 'storage_100', null, 'test');
+        $csrf = $a['c']->csrf();
+        $multi = curl_multi_init();
+        $handles = [];
+        for ($i = 0; $i < 6; $i++) {
+            $ch = curl_init(getenv('CRVIDEO_BASE_URL') . '/api/storage.php');
+            curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $csrf", 'Cookie: curtv_session=' . $a['c']->cookie()],
+                CURLOPT_POSTFIELDS => json_encode(['action' => 'begin', 'org_id' => $a['org'], 'filename' => 'big.mp4', 'size' => 40 * 1000 ** 3])]);
+            curl_multi_add_handle($multi, $ch);
+            $handles[] = $ch;
+        }
+        do {
+            curl_multi_exec($multi, $running);
+            curl_multi_select($multi, 0.1);
+        } while ($running);
+        $codes = array_count_values(array_map(static fn ($h) => curl_getinfo($h, CURLINFO_RESPONSE_CODE), $handles));
+        check(($codes[200] ?? 0) === 2 && ($codes[403] ?? 0) === 4, '100 GB holds two 40 GB reservations: ' . json_encode($codes));
+        Db::run('UPDATE media_assets SET expires_at = 0 WHERE org_id = ?', [$orgId]);
+        check(Storage::expire() === 2 && expect(200, $a['c']->get("/api/storage.php?action=dashboard&org_id={$a['org']}"), 'd')['used'] === 0, 'abandoned reservations released');
+
+        $size = Storage::PART_SIZE * 2 + 1234;
+        $data = random_bytes($size);
+        $up = expect(200, storage($a, 'begin', ['filename' => 'noise.mp4', 'size' => $size]), 'multipart begin');
+        check($up['parts'] === 3, 'three parts');
+        $parts = [];
+        foreach ([2, 1, 3] as $n) {
+            $url = expect(200, storage($a, 'part_url', ['asset' => $up['asset'], 'part' => $n]), 'part url')['url'];
+            [$code, $etag] = bucket_put($url, substr($data, ($n - 1) * Storage::PART_SIZE, Storage::PART_SIZE));
+            check($code === 200, "part $n: $code");
+            $parts[] = ['number' => $n, 'etag' => $etag];
+        }
+        expect(200, storage($a, 'complete', ['asset' => $up['asset'], 'parts' => $parts]), 'complete');
+        check(Storage::inspect() === 1, 'inspected');
+        $file = expect(200, $a['c']->get("/api/storage.php?action=dashboard&org_id={$a['org']}"), 'd')['files'][0];
+        check($file['bytes'] === $size && $file['status'] === 'rejected', 'random bytes are not a video: ' . json_encode($file));
+
+        S3::fromConfig()->put("orgs/{$a['org']}/orphan/source.mp4", 'x', 'video/mp4');
+        check(Storage::reconcile()['orphans_deleted'] === 1, 'orphan removed');
+        check(S3::fromConfig()->head("orgs/{$a['org']}/orphan/source.mp4") === null, 'gone');
+    };
+}
 
 $filter = $argv[1] ?? '';
 $passed = $failed = 0;

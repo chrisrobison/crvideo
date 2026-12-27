@@ -79,6 +79,7 @@ async function dashboard(user) {
     const box = el("section", {}, el("h2", {}, org.name), el("p", { className: "muted" }, `${org.limits.label} plan · your role: ${org.role}`));
     box.append(el("p", {}, el("a", { href: `../scheduler/?org=${org.id}` }, "Open Studio (programming, schedule, Bump Studio, Explorer)")));
     if (org.role === "owner") box.append(billingPanel(org));
+    if (org.role !== "programmer") box.append(storagePanel(org));
     for (const c of channels.filter((x) => x.org_id === org.id)) box.append(channelCard(c));
     if (org.role === "owner") {
       box.append(
@@ -100,21 +101,21 @@ function watchUrl(key) {
   return new URL(`../channels/watch.html?ch=${key}`, location.href).href;
 }
 
-function billingPanel(org) {
+function billingPanel(org, kind = "plan") {
   const body = el("div");
-  const send = (action, data = {}) => request("../api/billing.php", { action, org_id: org.id, ...data });
+  const send = (action, data = {}) => request("../api/billing.php", { action, org_id: org.id, kind, ...data });
   const load = async (message) => {
-    const b = await request(`../api/billing.php?action=status&org_id=${org.id}`);
+    const b = await request(`../api/billing.php?action=status&org_id=${org.id}&kind=${kind}`);
     const paid = ["ACTIVE", "PENDING"].includes(b.status) && !b.cancel_date;
     const day = (t) => new Date(t * 1000).toLocaleDateString();
     body.replaceChildren(...[
-      el("p", {}, `Current plan: ${b.plans[b.plan].label}.`,
+      el("p", {}, `${kind === "storage" ? "Storage plan" : "Current plan"}: ${b.plans[b.plan]?.label ?? "none"}.`,
         b.complimentary ? " Granted by CURTV." : "",
         b.cancel_date ? ` Cancelled; paid through ${b.charged_through || b.cancel_date}.` : "",
         b.past_due_until ? ` Payment failed: update payment before ${day(b.past_due_until)} to keep your plan. Nothing is deleted.` : ""),
       b.available ? null : el("p", { className: "muted" }, "Online payment is not set up on this server."),
       ...(!b.available ? [] : Object.entries(b.plans).filter(([key, p]) => p.price_usd > 0 && !(paid && key === b.subscribed_plan)).map(([key, p]) =>
-        button(`${paid ? "Switch to" : "Subscribe to"} ${p.label}: $${p.price_usd}/month, ${p.channels} channel${p.channels > 1 ? "s" : ""}`, async () => {
+        button(`${paid ? "Switch to" : "Subscribe to"} ${p.label}: $${p.price_usd}/month${p.channels ? `, ${p.channels} channel${p.channels > 1 ? "s" : ""}` : " of storage"}`, async () => {
           if (paid) { await send("change_plan", { plan: key }); await load("Plan change requested; it applies at your next billing date."); }
           else location.href = (await send("checkout", { plan: key })).url;
         }, true))),
@@ -123,7 +124,80 @@ function billingPanel(org) {
     ].filter(Boolean));
     if (message) say(message);
   };
-  return el("details", { ontoggle() { if (this.open) run(load); } }, el("summary", {}, "Plan and billing"), body);
+  return el("details", { ontoggle() { if (this.open) run(load); } }, el("summary", {}, kind === "storage" ? "Storage plan" : "Plan and billing"), body);
+}
+
+const size = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
+/** PUT with progress; resolves with the ETag the bucket returns. */
+function put(url, blob, contentType, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    if (contentType) xhr.setRequestHeader("Content-Type", contentType);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => (xhr.status < 300 ? resolve(xhr.getResponseHeader("ETag")) : reject(new Error(`Upload failed (HTTP ${xhr.status}).`)));
+    xhr.onerror = () => reject(new Error("Upload failed: check the connection (and the bucket's CORS settings)."));
+    xhr.send(blob);
+  });
+}
+
+async function upload(orgId, file, progress) {
+  const send = (action, data) => request("../api/storage.php", { action, org_id: orgId, ...data });
+  const started = await send("begin", { filename: file.name, size: file.size });
+  const show = (done) => { progress.value = done / file.size; };
+  progress.hidden = false;
+  if (!started.multipart) {
+    await put(started.url, file, started.content_type, show);
+    return send("complete", { asset: started.asset });
+  }
+  const parts = [];
+  for (let n = 1; n <= started.parts; n++) {
+    const from = (n - 1) * started.part_size;
+    const blob = file.slice(from, from + started.part_size);
+    let etag = null;
+    for (let attempt = 1; !etag; attempt++) { // a dropped part is retried, not the whole file
+      try {
+        etag = await put((await send("part_url", { asset: started.asset, part: n })).url, blob, null, (sent) => show(from + sent));
+        if (!etag) throw new Error("The bucket did not expose the ETag header; fix its CORS settings.");
+      } catch (err) {
+        if (attempt >= 4) throw err;
+        await new Promise((r) => setTimeout(r, attempt * 2000));
+      }
+    }
+    parts.push({ number: n, etag });
+  }
+  return send("complete", { asset: started.asset, parts });
+}
+
+function storagePanel(org) {
+  const body = el("div");
+  const load = async () => {
+    const d = await request(`../api/storage.php?action=dashboard&org_id=${org.id}`);
+    const picker = el("input", { type: "file", ariaLabel: "File to upload", accept: ".mp4,.m4v,.webm,.mp3,.m4a,.jpg,.png,.webp" });
+    const progress = el("progress", { max: 1, value: 0, hidden: true });
+    picker.onchange = () => run(async () => {
+      picker.disabled = true;
+      await upload(org.id, picker.files[0], progress);
+      await load();
+      say("Uploaded. It can be used once it has been checked (usually within a minute).");
+    });
+    body.replaceChildren(...[
+      el("p", {}, d.quota ? `${size(d.used)} of ${size(d.quota)} used.` : "No storage plan: you can still use your own hosting."),
+      d.quota ? el("meter", { max: d.quota, value: d.used, ariaLabel: "Storage used" }) : null,
+      el("p", { className: "muted" }, Object.entries(d.by_kind).map(([k, n]) => `${k}: ${size(Number(n))}`).join(" · ")),
+      d.available && d.quota ? el("label", {}, "Upload a video, audio or image", picker) : null,
+      progress,
+      el("ul", {}, ...d.files.map((f) => el("li", {},
+        `${f.filename} · ${size(f.bytes)} · ${f.status}${f.in_use ? "" : " · unused"}${f.problem ? ` · ${f.problem}` : ""} `,
+        button("Delete", async () => {
+          await request("../api/storage.php", { action: "delete", org_id: org.id, asset: f.id, force: !f.in_use || confirm("A channel uses this file. Delete anyway?") });
+          await load();
+        }, true)))),
+      org.role === "owner" ? billingPanel(org, "storage") : null,
+    ].filter(Boolean));
+  };
+  return el("details", { ontoggle(e) { if (e.target === this && this.open) run(load); } }, el("summary", {}, "Managed storage"), body);
 }
 
 function channelCard(c) {
@@ -173,6 +247,21 @@ function channelCard(c) {
         ["rights_holder", "Rights holder", { required: false }],
         ["rights_attested", "I have the right to broadcast this video", { type: "checkbox" }],
       ], "Add video", async (v) => { await send("add_video", { ...v, duration: Number(v.duration) }); await reload("Video added. Publish to put it on air."); }));
+      const mine = el("div");
+      parts.push(el("details", { ontoggle() {
+        if (!this.open) return;
+        run(async () => {
+          const stored = await request(`../api/storage.php?action=dashboard&org_id=${c.org_id}`);
+          const ready = stored.files.filter((f) => f.status === "ready" && f.duration);
+          mine.replaceChildren(!ready.length ? el("p", { className: "muted" }, "No checked files in storage yet.") : form("Add from storage", [
+            ["asset", "File", ready.map((f) => f.id)],
+            ["title", "Title"],
+            ["rights_status", "Rights basis", ["own_work", "creator_permission", "licensed", "public_domain"]],
+            ["rights_attested", "I have the right to broadcast this file", { type: "checkbox" }],
+          ], "Add", async (v) => { await send("add_video", v); await reload("Video added. Publish to put it on air."); }));
+          mine.querySelectorAll("option").forEach((o) => { o.textContent = ready.find((f) => f.id === o.value)?.filename ?? o.textContent; });
+        });
+      } }, el("summary", {}, "Add from your managed storage"), mine));
       const found = el("div");
       parts.push(el("details", {}, el("summary", {}, "Import from the Internet Archive or a JSON list"),
         form("Internet Archive item", [["identifier", "Item identifier or details URL"]], "Look up", async (v) => {
