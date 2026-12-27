@@ -75,6 +75,7 @@ async function dashboard(user) {
   }
   for (const org of orgs) {
     const box = el("section", {}, el("h2", {}, org.name), el("p", { className: "muted" }, `${org.limits.label} plan · your role: ${org.role}`));
+    box.append(el("p", {}, el("a", { href: `../scheduler/?org=${org.id}` }, "Open Studio (programming, schedule, Bump Studio, Explorer)")));
     for (const c of channels.filter((x) => x.org_id === org.id)) box.append(channelCard(c));
     if (org.role === "owner") {
       box.append(

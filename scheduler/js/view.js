@@ -35,9 +35,11 @@ export function viewFromSearch(search) {
 /** The URL (path + query + hash) that represents `view`, derived from `href`. */
 export function urlForView(view, href) {
   const u = new URL(href, "http://x.invalid/");
+  const org = u.searchParams.get("org"); // a broadcaster's Studio stays scoped across views
   if (view === "schedule") u.search = "";
   else if (view === "explorer" && viewFromSearch(u.search) === "explorer") { /* keep Explorer's own params */ }
   else u.search = `?view=${view}`;
+  if (org && !u.searchParams.has("org")) u.searchParams.set("org", org);
   return u.pathname + u.search + u.hash;
 }
 

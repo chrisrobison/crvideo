@@ -43,31 +43,39 @@ function admin_is_entry_script(string $file): bool
     return PHP_SAPI !== 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? '')) === realpath($file);
 }
 
-/** Platform administrators only. Fails closed: any problem refuses the request. */
-function admin_require_auth(): void
+/**
+ * Authenticates the request and returns the tree it works on (see
+ * server/app/Context.php). Fails closed: any problem refuses the request.
+ *
+ * @param array<string,string> $orgPermissions action => permission for ?org= requests
+ * @return array{org:?array,user:?array,channels:string,series:string,bumps:string}
+ */
+function admin_require_auth(array $orgPermissions = []): array
 {
     try {
-        foreach (['Config', 'Db', 'Http', 'Support', 'Auth'] as $class) {
+        foreach (['Config', 'Db', 'Http', 'Support', 'Auth', 'Orgs', 'Context'] as $class) {
             require_once __DIR__ . "/../app/$class.php";
         }
         Http::startSession();
-        $user = Auth::user();
-        if ($user === null) {
-            throw new ApiError('Sign in first.', 401);
-        }
-        if ($user['platform_role'] !== 'admin') {
-            throw new ApiError('Platform administrators only.', 403);
-        }
-        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
-            Http::requireCsrf();
-        }
+        $context = StudioContext::enter($orgPermissions);
         session_write_close(); // publishes and imports run long; do not hold the session lock
+        return $context;
     } catch (ApiError $e) {
         admin_json_response($e->status, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
         error_log('curtv admin auth: ' . $e->getMessage());
         admin_json_response(503, ['ok' => false, 'error' => 'Accounts are not configured; see docs/accounts.md.']);
     }
+}
+
+/** Unexpected errors are logged, never echoed (messages can contain paths). */
+function admin_internal_error(Throwable $e): never
+{
+    error_log('curtv admin: ' . $e);
+    if (class_exists('ApiError', false) && $e instanceof ApiError) {
+        admin_json_response($e->status, ['ok' => false, 'error' => $e->getMessage()]);
+    }
+    admin_json_response(500, ['ok' => false, 'error' => 'Internal error.']);
 }
 
 function admin_json_response(int $status, array $body): never

@@ -11,6 +11,12 @@
 // These endpoints require a signed-in platform administrator. A 401 sends the
 // browser to the account page; writes carry the session's CSRF token.
 
+import { CHANNELS_URL } from "../../channels/broadcast.js";
+
+// scheduler/?org=<id> is a broadcaster's Studio: every endpoint is scoped to it.
+const ORG = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("org");
+const scoped = (url) => (ORG ? `${url}${url.includes("?") ? "&" : "?"}org=${encodeURIComponent(ORG)}` : url);
+
 const SERIES_ENDPOINT = "../server/series-admin.php";
 const CHANNEL_ENDPOINT = "../server/channel-admin.php";
 const ANNOUNCER_ENDPOINT = "../server/announcer-admin.php";
@@ -28,12 +34,12 @@ async function parse(r) {
 }
 
 async function getJson(url) {
-  return parse(await fetch(url, { cache: "no-store" }));
+  return parse(await fetch(url === SESSION_ENDPOINT ? url : scoped(url), { cache: "no-store" }));
 }
 
 async function postJson(url, payload) {
   const { csrf } = await getJson(SESSION_ENDPOINT);
-  return parse(await fetch(url, {
+  return parse(await fetch(scoped(url), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify(payload),
@@ -60,6 +66,8 @@ export const channelAdminApi = {
 // The channels' own static files, read directly (they are plain JSON next to
 // the player): the live schedule, the previous publish (.bak), the meta
 // (anchor) and the announcer's generated announcements. Read-only.
+const channelFile = (path) => new URL(path, CHANNELS_URL).href;
+
 async function getStatic(path, { optional = false } = {}) {
   const r = await fetch(path, { cache: "no-store" });
   if (!r.ok) {
@@ -70,10 +78,10 @@ async function getStatic(path, { optional = false } = {}) {
 }
 
 export const scheduleFileApi = {
-  schedule: (id) => getStatic(`../channels/${encodeURIComponent(id)}/schedule.json`),
-  previousSchedule: (id) => getStatic(`../channels/${encodeURIComponent(id)}/schedule.json.bak`, { optional: true }),
-  meta: (id) => getStatic(`../channels/${encodeURIComponent(id)}/meta.json`),
-  announcements: (id) => getStatic(`../channels/${encodeURIComponent(id)}/announcements.json`, { optional: true }).then((j) => j?.announcements || []),
+  schedule: (id) => getStatic(channelFile(`${encodeURIComponent(id)}/schedule.json`)),
+  previousSchedule: (id) => getStatic(channelFile(`${encodeURIComponent(id)}/schedule.json.bak`), { optional: true }),
+  meta: (id) => getStatic(channelFile(`${encodeURIComponent(id)}/meta.json`)),
+  announcements: (id) => getStatic(channelFile(`${encodeURIComponent(id)}/announcements.json`), { optional: true }).then((j) => j?.announcements || []),
 };
 
 // server/announcer-admin.php -- the AI continuity announcer's admin surface

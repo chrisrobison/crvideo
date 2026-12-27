@@ -22,12 +22,22 @@ try {
         $user = Auth::user();
         session_write_close();
     }
-    $channel = count($parts) === 2 ? Viewer::resolve($parts[0], $user) : null;
-    $data = $channel === null ? null : Viewer::file($channel, $parts[1]);
+    $data = null;
+    if (count($parts) === 2 && preg_match('/^o-([0-9a-f]{32})$/', $parts[0], $m) === 1) {
+        if ($user !== null) {
+            Orgs::authorize($user, $m[1], 'channel.view'); // throws 404 for non-members
+            $data = Viewer::studioFile($m[1], $parts[1]);
+        }
+    } elseif (count($parts) === 2) {
+        $channel = Viewer::resolve($parts[0], $user);
+        $data = $channel === null ? null : Viewer::file($channel, $parts[1]);
+    }
     if ($data === null) {
         Http::json(404, ['error' => 'Not found.']);
     }
     Http::json(200, $data);
+} catch (ApiError $e) {
+    Http::json($e->status, ['error' => $e->getMessage()]);
 } catch (Throwable $e) {
     error_log('curtv view: ' . $e);
     Http::json(500, ['error' => 'Internal error.']);

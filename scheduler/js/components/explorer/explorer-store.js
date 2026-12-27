@@ -106,7 +106,8 @@ class ExplorerStore {
     if (serializeRoute(next) === serializeRoute(this.route)) return false;
     this.route = next;
     if (this.win) {
-      const url = `${this.win.location.pathname}?${serializeRoute(next)}${this.win.location.hash}`;
+      const org = new URLSearchParams(this.win.location.search).get("org"); // keep a broadcaster's Studio scoped
+      const url = `${this.win.location.pathname}?${serializeRoute(next)}${org ? `&org=${encodeURIComponent(org)}` : ""}${this.win.location.hash}`;
       try {
         if (this.active && !replace) this.win.history.pushState({ explorer: true }, "", url);
         else this.win.history.replaceState({ explorer: true }, "", url);

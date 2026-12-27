@@ -41,7 +41,13 @@ final class AdminValidationError extends RuntimeException
 }
 
 const SERIES_ADMIN_STATUS_VALUES = ['candidate', 'approved', 'rejected', 'disabled'];
-const SERIES_ADMIN_RIGHTS_VALUES = ['unverified', 'creator_permission', 'licensed', 'public_domain', 'restricted'];
+const SERIES_ADMIN_RIGHTS_VALUES = ['unverified', 'own_work', 'creator_permission', 'licensed', 'public_domain', 'restricted'];
+
+/** Tenant imports spend the platform's YouTube quota, so they are capped per plan. */
+function series_admin_tenant_import_limit(array $org): void
+{
+    RateLimit::hit('import:' . $org['id'], Orgs::plan($org['plan'])['imports_per_day'], 86400);
+}
 
 /** @return list<array<string,mixed>> */
 function series_admin_list(string $seriesDir = ADMIN_SERIES_DIR): array
@@ -269,13 +275,15 @@ function series_admin_new_import(array $body, string $seriesDir = ADMIN_SERIES_D
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
 if (admin_is_entry_script(__FILE__)) {
-    admin_require_auth();
+    $ctx = admin_require_auth([
+        'list' => 'channel.view', 'save_episode' => 'media.edit', 'refresh' => 'media.edit', 'new_import' => 'media.edit',
+    ]);
 
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'series' => series_admin_list()]);
+                admin_json_response(200, ['ok' => true, 'series' => series_admin_list($ctx['series'])]);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
         }
@@ -283,19 +291,22 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
+            if ($ctx['org'] !== null && $action !== 'save_episode') {
+                series_admin_tenant_import_limit($ctx['org']);
+            }
             $result = match ($action) {
-                'save_episode' => series_admin_save_episode($body),
-                'refresh' => series_admin_refresh($body),
-                'new_import' => series_admin_new_import($body),
+                'save_episode' => series_admin_save_episode($body, $ctx['series']),
+                'refresh' => series_admin_refresh($body, $ctx['series']),
+                'new_import' => series_admin_new_import($body, $ctx['series']),
                 default => throw new AdminValidationError('Unknown action.'),
             };
-            admin_json_response(200, ['ok' => true] + $result);
+            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);
     } catch (AdminValidationError $e) {
         admin_json_response(400, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
-        admin_json_response(500, ['ok' => false, 'error' => $e->getMessage()]);
+        admin_internal_error($e);
     }
 }

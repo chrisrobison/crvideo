@@ -12,3 +12,4 @@ require_once __DIR__ . '/Orgs.php';
 require_once __DIR__ . '/Channels.php';
 require_once __DIR__ . '/Studio.php';
 require_once __DIR__ . '/Viewer.php';
+require_once __DIR__ . '/Context.php';

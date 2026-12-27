@@ -584,19 +584,22 @@ function bump_admin_list_schedules(string $channelsDir = ADMIN_CHANNELS_DIR): ar
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
 if (admin_is_entry_script(__FILE__)) {
-    admin_require_auth();
+    $ctx = admin_require_auth([
+        'list' => 'channel.view', 'media' => 'channel.view', 'schedules' => 'channel.view',
+        'create' => 'media.edit', 'update' => 'media.edit', 'delete' => 'media.edit', 'save_schedule' => 'schedule.edit',
+    ]);
 
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'bumps' => bump_admin_list()]);
+                admin_json_response(200, ['ok' => true, 'bumps' => bump_admin_list($ctx['bumps'])]);
             }
             if ($action === 'media') {
-                admin_json_response(200, ['ok' => true] + bump_admin_list_media());
+                admin_json_response(200, ['ok' => true] + bump_admin_list_media(ADMIN_ROOT, $ctx['channels']));
             }
             if ($action === 'schedules') {
-                admin_json_response(200, ['ok' => true, 'channels' => bump_admin_list_schedules()]);
+                admin_json_response(200, ['ok' => true, 'channels' => bump_admin_list_schedules($ctx['channels'])]);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
         }
@@ -605,10 +608,10 @@ if (admin_is_entry_script(__FILE__)) {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
             $result = match ($action) {
-                'create' => bump_admin_create($body),
-                'update' => bump_admin_update($body),
-                'delete' => bump_admin_delete($body),
-                'save_schedule' => bump_admin_save_schedule($body),
+                'create' => bump_admin_create($body, $ctx['bumps']),
+                'update' => bump_admin_update($body, $ctx['bumps']),
+                'delete' => bump_admin_delete($body, $ctx['bumps']),
+                'save_schedule' => bump_admin_save_schedule($body, $ctx['channels'], $ctx['bumps']),
                 default => throw new BumpAdminValidationError('Unknown action.'),
             };
             admin_json_response(200, ['ok' => true] + $result);
@@ -618,6 +621,6 @@ if (admin_is_entry_script(__FILE__)) {
     } catch (BumpAdminValidationError $e) {
         admin_json_response(400, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
-        admin_json_response(500, ['ok' => false, 'error' => $e->getMessage()]);
+        admin_internal_error($e);
     }
 }

@@ -39,6 +39,42 @@ final class Viewer
         return $allowed === null ? null : $channel;
     }
 
+    /** The whole workspace, unfiltered, for the organization's own members
+     *  (view.php/o-<org id>/...). Paths are matched, never joined as given. */
+    public static function studioFile(string $orgPublicId, string $path): ?array
+    {
+        $ws = Orgs::workspace($orgPublicId);
+        $read = static function (string $file): ?array {
+            $data = is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
+            return is_array($data) ? $data : null;
+        };
+        $id = '[a-z0-9][a-z0-9-]{0,99}';
+        if ($path === 'channels/channels.php') {
+            $channels = [];
+            foreach (glob("$ws/channels/*/meta.json") ?: [] as $file) {
+                $meta = $read($file);
+                if ($meta !== null && empty($meta['hidden'])) {
+                    $channels[] = ['id' => basename(dirname($file))] + $meta;
+                }
+            }
+            return ['channels' => $channels];
+        }
+        if ($path === 'bumps/list.php') {
+            return ['bumps' => array_values(array_filter(array_map(
+                static fn (string $f): ?array => ($d = $read($f)) === null ? null : ['id' => basename($f, '.json')] + $d,
+                glob("$ws/bumps/*.json") ?: [],
+            )))];
+        }
+        $files = 'meta|schedule|catalog|programming|continuity|announcements|bump-schedule|theme';
+        if (preg_match("#^channels/$id/(?:$files)\\.json$#", $path) === 1
+            || preg_match("#^channels/$id/schedule\\.json\\.bak$#", $path) === 1
+            || preg_match("#^series/$id/series\\.json$#", $path) === 1
+            || preg_match("#^bumps/$id\\.json$#", $path) === 1) {
+            return $read("$ws/$path");
+        }
+        return null;
+    }
+
     /**
      * A viewer-safe projection of one workspace file. $path is the part after
      * view.php/<key>/ and is matched against a fixed list, never joined as given.
@@ -56,8 +92,13 @@ final class Viewer
             $schedule = $read("$dir/schedule.json");
             return $schedule === null ? null : array_diff_key($schedule, ['_publish' => 1, '_studio' => 1]);
         }
-        if ($path === 'channels/c/theme.json' || $path === 'channels/c/bump-schedule.json') {
+        if (in_array($path, ['channels/c/theme.json', 'channels/c/bump-schedule.json', 'channels/c/announcements.json'], true)) {
             return $read("$dir/" . basename($path));
+        }
+        if (preg_match('#^bumps/([a-z0-9][a-z0-9-]{0,59})\.json$#', $path, $m) === 1) {
+            // Only bumps this channel actually schedules.
+            $schedule = $read("$dir/bump-schedule.json");
+            return in_array($m[1], array_column($schedule['rules'] ?? [], 'bumpId'), true) ? $read("$ws/bumps/{$m[1]}.json") : null;
         }
         if ($path === 'channels/c/meta.json') {
             $meta = $read("$dir/meta.json");

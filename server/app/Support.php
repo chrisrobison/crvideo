@@ -57,6 +57,30 @@ final class RateLimit
     }
 }
 
+/** Monthly plan allowances for costly work (speech synthesis, AI writing). */
+final class Usage
+{
+    public static function used(int $orgId, string $metric): int
+    {
+        return (int) (Db::one('SELECT used FROM usage_counters WHERE org_id = ? AND metric = ? AND period = ?', [$orgId, $metric, gmdate('Y-m')])['used'] ?? 0);
+    }
+
+    /** Atomic: concurrent calls cannot exceed the allowance. */
+    public static function consume(array $org, string $metric, int $n): void
+    {
+        $limit = Orgs::limits($org)[$metric . '_per_month'] ?? 0;
+        $period = gmdate('Y-m');
+        Db::run('INSERT IGNORE INTO usage_counters (org_id, metric, period, used) VALUES (?, ?, ?, 0)', [$org['id'], $metric, $period]);
+        $ok = Db::run(
+            'UPDATE usage_counters SET used = used + ? WHERE org_id = ? AND metric = ? AND period = ? AND used + ? <= ?',
+            [$n, $org['id'], $metric, $period, $n, $limit],
+        )->rowCount() === 1;
+        if (!$ok) {
+            throw new ApiError("Your plan's monthly $metric allowance is used up.", 403);
+        }
+    }
+}
+
 final class Audit
 {
     public static function log(string $action, ?int $actorId, ?int $orgId = null, string $target = ''): void

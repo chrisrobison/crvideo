@@ -306,7 +306,7 @@ export class ChannelPlayer extends HTMLElementBase {
     loadBumpSchedule(next).then(async (schedule) => {
       if (this._channel !== next) return;
       const rules = schedule.enabled ? schedule.rules : [];
-      const bumpDefinitions = await loadBumpDefinitionsFor(rules);
+      const bumpDefinitions = await loadBumpDefinitionsFor(rules, next.bumpsUrl);
       if (this._channel !== next) return;
       this._bumpSchedule = rules;
       this._bumpDefinitions = bumpDefinitions;

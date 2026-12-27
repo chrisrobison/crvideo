@@ -269,6 +269,40 @@ function announcer_admin_voices(string $channelId, string $channelsDir = ADMIN_C
     return KokoroHttpTtsProvider::listVoices($config['tts'] ?? [], 8);
 }
 
+/** @return list<string> extra CLI flags when working outside the repo tree */
+function announcer_admin_root_args(string $channelsDir): array
+{
+    return $channelsDir === ADMIN_CHANNELS_DIR ? [] : ["--channels-root=$channelsDir", '--series-root=' . dirname($channelsDir) . '/series'];
+}
+
+/** Broadcasters may not choose writer or TTS settings (no endpoint URLs, no CLI
+ *  options), and generation is metered against the plan. */
+function announcer_admin_tenant_guard(array $org, string $action, array $body): array
+{
+    if (isset($body['config']) && is_array($body['config'])) {
+        unset($body['config']['tts'], $body['config']['writer']);
+    }
+    if (in_array($action, ['regenerate', 'generate_queue', 'preview_voice'], true)) {
+        Usage::consume($org, 'announcements', 1);
+    }
+    return $body;
+}
+
+/** Pins the platform-controlled settings in a tenant channel's announcer.json.
+ *  Audio goes to a per-organization folder so channels cannot collide. */
+function announcer_admin_tenant_pin(array $org, string $channelDir): void
+{
+    $path = "$channelDir/announcer.json";
+    $config = is_file($path) ? json_decode((string) file_get_contents($path), true) : null;
+    if (!is_array($config)) {
+        return;
+    }
+    unset($config['tts']);
+    $config['writer'] = ['provider' => Orgs::plan($org['plan'])['ai_writer'] ? 'claude-cli' : 'template'];
+    $config['mediaRoot'] = "media/announcements/t/{$org['public_id']}";
+    admin_atomic_write_json($path, $config);
+}
+
 /** @return list<string> */
 function announcer_admin_build_regenerate_argv(string $channelId, string $transitionId, array $body): array
 {
@@ -306,6 +340,7 @@ function announcer_admin_regenerate(array $body, string $channelsDir = ADMIN_CHA
     }
 
     $argv = announcer_admin_build_regenerate_argv((string) $channelId, (string) $transitionId, $body);
+    $argv = array_merge($argv, announcer_admin_root_args($channelsDir));
     $result = admin_run_subprocess($argv);
 
     $announcement = null;
@@ -332,6 +367,7 @@ function announcer_admin_generate_queue(array $body, string $channelsDir = ADMIN
         throw new AnnouncerAdminValidationError('This channel has no announcer.json yet -- save a config first.');
     }
     $argv = [admin_php_binary(), ADMIN_ROOT . '/channels/announce.php', "--channel=$channelId", '--verbose'];
+    $argv = array_merge($argv, announcer_admin_root_args($channelsDir));
     return admin_run_subprocess($argv);
 }
 
@@ -406,16 +442,20 @@ function announcer_admin_approve_script(array $body, string $channelsDir = ADMIN
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
 if (admin_is_entry_script(__FILE__)) {
-    admin_require_auth();
+    $ctx = admin_require_auth([
+        'list' => 'channel.view', 'voices' => 'channel.view', 'save_config' => 'schedule.edit',
+        'preview_voice' => 'schedule.edit', 'regenerate' => 'schedule.edit',
+        'generate_queue' => 'schedule.edit', 'approve_script' => 'schedule.edit',
+    ]);
 
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'channels' => announcer_admin_list()]);
+                admin_json_response(200, ['ok' => true, 'channels' => announcer_admin_list($ctx['channels'])]);
             }
             if ($action === 'voices') {
-                $result = announcer_admin_voices((string) ($_GET['channel_id'] ?? ''));
+                $result = announcer_admin_voices((string) ($_GET['channel_id'] ?? ''), $ctx['channels']);
                 admin_json_response(200, ['ok' => true] + $result);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
@@ -424,21 +464,27 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
+            if ($ctx['org'] !== null) {
+                $body = announcer_admin_tenant_guard($ctx['org'], (string) $action, $body);
+            }
             $result = match ($action) {
-                'save_config' => announcer_admin_save_config($body),
-                'preview_voice' => announcer_admin_preview_voice($body),
-                'regenerate' => announcer_admin_regenerate($body),
-                'generate_queue' => announcer_admin_generate_queue($body),
-                'approve_script' => announcer_admin_approve_script($body),
+                'save_config' => announcer_admin_save_config($body, $ctx['channels']),
+                'preview_voice' => announcer_admin_preview_voice($body, $ctx['channels']),
+                'regenerate' => announcer_admin_regenerate($body, $ctx['channels']),
+                'generate_queue' => announcer_admin_generate_queue($body, $ctx['channels']),
+                'approve_script' => announcer_admin_approve_script($body, $ctx['channels']),
                 default => throw new AnnouncerAdminValidationError('Unknown action.'),
             };
-            admin_json_response(200, ['ok' => true] + $result);
+            if ($ctx['org'] !== null && $action === 'save_config') {
+                announcer_admin_tenant_pin($ctx['org'], $ctx['channels'] . '/' . $body['channel_id']);
+            }
+            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);
     } catch (AnnouncerAdminValidationError $e) {
         admin_json_response(400, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
-        admin_json_response(500, ['ok' => false, 'error' => $e->getMessage()]);
+        admin_internal_error($e);
     }
 }

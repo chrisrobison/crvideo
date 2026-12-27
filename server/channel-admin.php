@@ -285,7 +285,7 @@ function channel_admin_build_publish_argv(string $channelId, array $body): array
 }
 
 /** @return array{exitCode:int, stdout:string, stderr:string, dry_run:bool} */
-function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS_DIR): array
+function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, bool $inWorkspace = false): array
 {
     $channelId = $body['channel_id'] ?? null;
     $dir = admin_existing_channel_dir($channelId, $channelsDir);
@@ -297,6 +297,9 @@ function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS
     }
     $dryRun = !empty($body['dry_run']);
     $argv = channel_admin_build_publish_argv((string) $channelId, $body);
+    if ($inWorkspace) {
+        $argv[] = "--channels-root=$channelsDir";
+    }
     $result = admin_run_subprocess($argv);
     return ['dry_run' => $dryRun] + $result;
 }
@@ -410,13 +413,16 @@ function channel_admin_preview_schedule(array $body, string $channelsDir = ADMIN
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
 if (admin_is_entry_script(__FILE__)) {
-    admin_require_auth();
+    $ctx = admin_require_auth([
+        'list' => 'channel.view', 'save_catalog' => 'media.edit', 'save_programming' => 'schedule.edit',
+        'publish' => 'publish', 'preview_schedule' => 'schedule.edit',
+    ]);
 
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'channels' => channel_admin_list()]);
+                admin_json_response(200, ['ok' => true, 'channels' => channel_admin_list($ctx['channels'], $ctx['series'])]);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
         }
@@ -425,19 +431,19 @@ if (admin_is_entry_script(__FILE__)) {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
             $result = match ($action) {
-                'save_catalog' => channel_admin_save_catalog($body),
-                'save_programming' => channel_admin_save_programming($body),
-                'publish' => channel_admin_publish($body),
-                'preview_schedule' => channel_admin_preview_schedule($body),
+                'save_catalog' => channel_admin_save_catalog($body, $ctx['channels'], $ctx['series']),
+                'save_programming' => channel_admin_save_programming($body, $ctx['channels'], $ctx['series']),
+                'publish' => channel_admin_publish($body, $ctx['channels'], $ctx['org'] !== null),
+                'preview_schedule' => channel_admin_preview_schedule($body, $ctx['channels']),
                 default => throw new ChannelAdminValidationError('Unknown action.'),
             };
-            admin_json_response(200, ['ok' => true] + $result);
+            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);
     } catch (ChannelAdminValidationError $e) {
         admin_json_response(400, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
-        admin_json_response(500, ['ok' => false, 'error' => $e->getMessage()]);
+        admin_internal_error($e);
     }
 }

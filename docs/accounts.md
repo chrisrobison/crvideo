@@ -120,3 +120,15 @@ php server/app/tests/run-tests.php
 ```
 
 The test database is emptied on every run.
+
+## Broadcaster Studio
+
+`scheduler/?org=<organization id>` (the "Open Studio" link on the account page) is
+the existing Scheduler, Explorer and Bump Studio scoped to one organization. Every
+admin endpoint accepts the same `?org=`, checks the member's role for each action,
+and reads and writes only that organization's workspace, including its own bump
+library. Members read workspace files through `view.php/o-<org id>/…`.
+
+Broadcasters cannot set speech or AI writer endpoints. Imports and announcement
+generation are limited per plan (`server/config/plans.php`). The Guide tab and the
+legacy demo schedule view still show the platform's public lineup and demo media.

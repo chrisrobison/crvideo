@@ -23,7 +23,14 @@ import {
 import { FillerRenderer } from "./filler.js";
 
 export const CHANNEL_ID = /^[a-z0-9][a-z0-9-]*$/;
-const CHANNELS_URL = new URL("./", import.meta.url);
+// In a broadcaster's Studio (scheduler/?org=<id>) every read comes from that
+// organization's workspace, which view.php serves in the repo's own layout.
+const APP_CHANNELS_URL = new URL("./", import.meta.url);
+const studioOrg = typeof location !== "undefined" && location.pathname?.includes("/scheduler/")
+  ? new URLSearchParams(location.search).get("org") : null;
+export const CHANNELS_URL = /^[0-9a-f]{32}$/.test(studioOrg || "")
+  ? new URL(`../view.php/o-${studioOrg}/channels/`, import.meta.url)
+  : APP_CHANNELS_URL;
 
 export { fetchJson };
 
@@ -327,6 +334,8 @@ export async function loadChannel(id, meta = null) {
     // and driven client-side; see player-adapters.js's "bump scheduling"
     // header. Lazily fetched.
     bumpScheduleUrl: new URL(meta.bumpSchedule || "bump-schedule.json", base).href,
+    // Where this channel's bump definitions live: a broadcaster channel has its own library.
+    bumpsUrl: new URL(shared ? "../../bumps/" : "../bumps/", shared ? base : CHANNELS_URL).href,
     timeline: buildTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
     // Guide-only projection (see buildEpgTimeline()); BroadcastPlayer never reads it.
     epgTimeline: buildEpgTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
@@ -370,7 +379,7 @@ const announcementManifests = new Map();
  *  https://host/media/... and gets a 404, so every card plays silently. Resolve such a
  *  path against the app root instead -- the directory above channels/, the same base
  *  the bump definitions use. Absolute http(s)/protocol-relative/relative URLs pass through. */
-export function resolveAnnouncementAudioUrl(audio, channelsUrl = CHANNELS_URL) {
+export function resolveAnnouncementAudioUrl(audio, channelsUrl = APP_CHANNELS_URL) {
   if (typeof audio !== "string" || !audio.startsWith("/") || audio.startsWith("//")) return audio;
   return new URL(audio.slice(1), new URL("../", channelsUrl)).href;
 }
@@ -414,18 +423,19 @@ const bumpDefinitions = new Map();
 /** One bump's definition (global bumps/<id>.json, see bumps/README.md),
  *  cached by id. Resolves to `null` -- never throws -- for an unknown or
  *  malformed id; that rule's window is then skipped. */
-export function loadBumpDefinition(id) {
-  if (!bumpDefinitions.has(id)) {
-    bumpDefinitions.set(id, fetchJson(new URL(`../bumps/${id}.json`, CHANNELS_URL)).catch(() => null));
+export function loadBumpDefinition(id, bumpsUrl = new URL("../bumps/", CHANNELS_URL).href) {
+  const url = new URL(`${id}.json`, bumpsUrl).href;
+  if (!bumpDefinitions.has(url)) {
+    bumpDefinitions.set(url, fetchJson(url).catch(() => null));
   }
-  return bumpDefinitions.get(id);
+  return bumpDefinitions.get(url);
 }
 
 /** Resolves the bumpIds referenced by `rules` into `{[id]: definition}`;
  *  ids that fail to resolve are omitted. */
-export async function loadBumpDefinitionsFor(rules) {
+export async function loadBumpDefinitionsFor(rules, bumpsUrl) {
   const ids = [...new Set((rules || []).map((r) => r?.bumpId).filter(Boolean))];
-  const defs = await Promise.all(ids.map((id) => loadBumpDefinition(id)));
+  const defs = await Promise.all(ids.map((id) => loadBumpDefinition(id, bumpsUrl)));
   const out = {};
   ids.forEach((id, i) => { if (defs[i]) out[id] = defs[i]; });
   return out;

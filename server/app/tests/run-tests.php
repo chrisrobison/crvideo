@@ -208,7 +208,7 @@ $tests['operator endpoints refuse anonymous and tenant users'] = static function
     $b = broadcaster('network');
     foreach (['channel', 'series', 'announcer', 'bump', 'explorer'] as $name) {
         expect(401, client()->get("/server/$name-admin.php?action=list"), "$name anonymous GET");
-        expect(403, $b['c']->get("/server/$name-admin.php?action=list"), "$name tenant GET");
+        expect(403, $b['c']->get("/server/$name-admin.php?action=list"), "$name tenant GET without an org");
         expect(403, $b['c']->post("/server/$name-admin.php", ['action' => 'publish', 'channel_id' => 'comedy-club']), "$name tenant POST");
     }
 };
@@ -508,6 +508,55 @@ $tests['videos added later reach a programmed channel on the next publish'] = st
     expect(200, studio($b, 'publish'), 'second publish');
     $json = (string) file_get_contents(Orgs::workspace($b['org']) . "/channels/$series/schedule.json");
     check(str_contains($json, '"Second"'), 'the new video never airs');
+};
+
+$tests['broadcasters use the existing Studio endpoints, scoped to their organization'] = static function (): void {
+    $a = on_air('professional');
+    $b = on_air('professional');
+    $slug = 'ch-' . substr($a['channel'], 0, 12);
+    $list = expect(200, $a['c']->get("/server/channel-admin.php?action=list&org={$a['org']}"), 'own channels');
+    check(array_column($list['channels'], 'id') === [$slug], 'only the organization\'s channels');
+    check(array_column(expect(200, $a['c']->get("/server/series-admin.php?action=list&org={$a['org']}"), 'series')['series'], 'id') === [$slug], 'own series only');
+    check(count(expect(200, $a['c']->get("/server/explorer-admin.php?action=series_index&org={$a['org']}"), 'explorer')['series']) === 1, 'explorer scope');
+    foreach (['channel', 'series', 'announcer', 'bump'] as $name) {
+        expect(404, $b['c']->get("/server/$name-admin.php?action=list&org={$a['org']}"), "$name cross-tenant");
+    }
+    expect(404, $b['c']->post("/server/channel-admin.php?org={$a['org']}", ['action' => 'publish', 'channel_id' => $slug]), 'cross-tenant publish');
+    expect(400, $b['c']->post("/server/channel-admin.php?org={$b['org']}", ['action' => 'save_catalog', 'channel_id' => 'comedy-club', 'series_ids' => []]), 'house channel is out of reach');
+    expect(403, $a['c']->post("/server/channel-admin.php?org={$a['org']}", ['action' => 'surprise']), 'unknown action');
+
+    $bump = expect(200, $a['c']->post("/server/bump-admin.php?org={$a['org']}", ['action' => 'create', 'name' => 'Ours', 'background' => ['type' => 'color', 'color' => '#000']]), 'bump')['bump'];
+    check(is_file(Orgs::workspace($a['org']) . "/bumps/{$bump['id']}.json") && !is_file(Config::REPO_ROOT . "/bumps/{$bump['id']}.json"), 'bump library is per organization');
+    expect(200, $a['c']->post("/server/bump-admin.php?org={$a['org']}", ['action' => 'save_schedule', 'channel_id' => $slug, 'enabled' => true, 'rules' => [['bumpId' => $bump['id'], 'every' => 'hour', 'durationSeconds' => 15]]]), 'schedule bump');
+    expect(200, $a['c']->post("/server/channel-admin.php?org={$a['org']}", ['action' => 'save_programming', 'channel_id' => $slug,
+        'blocks' => [['id' => 'main', 'type' => 'series', 'recurrence' => ['frequency' => 'daily', 'time' => '00:00', 'timezone' => 'UTC'], 'duration' => 3600, 'series_id' => $slug, 'rotation' => ['mode' => 'sequential', 'loop' => true, 'anchor_date' => '2026-01-01']]]]), 'own programming');
+    $published = expect(200, $a['c']->post("/server/channel-admin.php?org={$a['org']}", ['action' => 'publish', 'channel_id' => $slug, 'dry_run' => true]), 'own publish');
+    check(($published['exitCode'] ?? 0) === 0 || !str_contains(json_encode($published), getenv('CRVIDEO_DATA_DIR') ?: '/nonexistent'), 'no server paths');
+    check(!str_contains(json_encode($published), Orgs::workspace($a['org'])), 'workspace path scrubbed');
+    visibility($a, 'unlisted');
+    expect(200, view(client(), $a['share'], "bumps/{$bump['id']}.json"), 'viewer loads the scheduled bump');
+
+    expect(200, $a['c']->get("/view.php/o-{$a['org']}/channels/$slug/schedule.json"), 'member reads the workspace');
+    expect(200, $a['c']->get("/view.php/o-{$a['org']}/channels/channels.php"), 'member channel list');
+    expect(404, $b['c']->get("/view.php/o-{$a['org']}/channels/$slug/schedule.json"), 'other tenant');
+    expect(404, client()->get("/view.php/o-{$a['org']}/channels/$slug/schedule.json"), 'anonymous');
+
+    $series = json_decode((string) file_get_contents(Orgs::workspace($a['org']) . "/series/$slug/series.json"), true);
+    $saved = $a['c']->post("/server/series-admin.php?org={$a['org']}", ['action' => 'save_episode', 'series_id' => $slug, 'episode_id' => $series['episodes'][0]['id'], 'status' => 'disabled', 'rights_status' => 'own_work', 'rights_notes' => null]);
+    expect(200, $saved, 'edit an episode');
+};
+
+$tests['broadcasters cannot choose announcer endpoints or writers'] = static function (): void {
+    $a = on_air('professional');
+    $slug = 'ch-' . substr($a['channel'], 0, 12);
+    $config = ['enabled' => true, 'voice' => 'af_heart', 'types' => ['coming_up_next'],
+        'tts' => ['provider' => 'kokoro-http', 'endpoint' => 'http://169.254.169.254'], 'writer' => ['provider' => 'mock', 'model' => '--dangerous'], 'mediaRoot' => '../..'];
+    expect(200, $a['c']->post("/server/announcer-admin.php?org={$a['org']}", ['action' => 'save_config', 'channel_id' => $slug, 'config' => $config]), 'save');
+    $saved = json_decode((string) file_get_contents(Orgs::workspace($a['org']) . "/channels/$slug/announcer.json"), true);
+    check(!isset($saved['tts']) && $saved['writer'] === ['provider' => 'claude-cli'] && $saved['mediaRoot'] === "media/announcements/t/{$a['org']}", json_encode($saved));
+    $free = on_air();
+    $freeSlug = 'ch-' . substr($free['channel'], 0, 12);
+    expect(403, $free['c']->post("/server/announcer-admin.php?org={$free['org']}", ['action' => 'generate_queue', 'channel_id' => $freeSlug]), 'no allowance on the free plan');
 };
 
 $filter = $argv[1] ?? '';

@@ -19,6 +19,12 @@ final class Orgs
         return $plans[$name] ?? $plans['personal'];
     }
 
+    /** The limits that apply to an organization row (its plan, for now). */
+    public static function limits(array $org): array
+    {
+        return self::plan($org['plan']);
+    }
+
     public static function create(array $user, array $body): array
     {
         $name = Input::string($body, 'name', 100);
