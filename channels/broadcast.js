@@ -238,6 +238,7 @@ function mapScheduleItem(item, start, end, formatTitle = null) {
     videoId,
     mediaUrl: item.media_url || null,
     sourceUrl: item.source_url || (item.source && item.source.url) || null,
+    service: item.source?.service || null,
     start, end,
   };
 }
@@ -641,7 +642,8 @@ export class BroadcastPlayer {
       return;
     }
     if (this.state !== "blocked" && this.state !== "loading") {
-      if (Date.now() - this.lastDriftCheck >= DRIFT_CHECK_MS) {
+      // A live stream has no timeline to hold it to.
+      if (this.airing.provider !== "live" && Date.now() - this.lastDriftCheck >= DRIFT_CHECK_MS) {
         this.lastDriftCheck = Date.now();
         const target = computeDriftCorrection(
           this.activeAdapter?.getCurrentTime(), now() - this.airing.startsAt, DRIFT_TOLERANCE, this.activeAdapter?.getDuration(),
@@ -686,7 +688,7 @@ export class BroadcastPlayer {
       this.video.hidden = this.activeProvider !== "html5";
       if (this.youtubeContainer) this.youtubeContainer.hidden = this.activeProvider !== "youtube";
       this.activeAdapter.play();
-      this.activeAdapter.seek(Math.max(0, now() - (this.airing?.startsAt ?? now())));
+      if (this.airing?.provider !== "live") this.activeAdapter.seek(Math.max(0, now() - (this.airing?.startsAt ?? now())));
       this.lastDriftCheck = 0; // re-check drift on the next tick
     } else {
       this.airing = null;
@@ -727,15 +729,17 @@ export class BroadcastPlayer {
     }
     this.continuityRenderer?.hide();
 
-    const adapter = airing.playable ? (airing.provider === "youtube" ? this.adapters.youtube : this.adapters.html5) : null;
+    // "external" titles are recommendations: nothing plays here, the slate links out.
+    const adapter = !airing.playable || airing.provider === "external" ? null
+      : airing.provider === "youtube" ? this.adapters.youtube : this.adapters.html5;
     // Pause, never destroy: the YouTube iframe is reused via loadVideoById() for the next YouTube program.
     if (this.activeAdapter && this.activeAdapter !== adapter) this.activeAdapter.pause();
 
     if (adapter) {
-      this.activeProvider = airing.provider;
+      this.activeProvider = airing.provider === "youtube" ? "youtube" : "html5"; // which surface is showing
       this.activeAdapter = adapter;
-      this.video.hidden = airing.provider !== "html5";
-      if (this.youtubeContainer) this.youtubeContainer.hidden = airing.provider !== "youtube";
+      this.video.hidden = this.activeProvider !== "html5";
+      if (this.youtubeContainer) this.youtubeContainer.hidden = this.activeProvider !== "youtube";
       this.activeAdapter.setMuted(this.muted);
       this.load();
     } else {
@@ -763,7 +767,7 @@ export class BroadcastPlayer {
   load() {
     this.setState("loading");
     this.lastDriftCheck = Date.now();
-    const offset = now() - this.airing.startsAt;
+    const offset = this.airing.provider === "live" ? 0 : now() - this.airing.startsAt;
     const source = this.activeProvider === "youtube" ? this.airing.videoId : this.airing.mediaUrl;
     this.activeAdapter.load(source, Math.max(0, offset));
   }

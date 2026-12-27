@@ -11,6 +11,8 @@ final class Studio
     private const MAX_EPISODES = 500;
     private const MAX_BLOCKS = 24;
     private const RIGHTS = ['creator_permission', 'licensed', 'public_domain', 'own_work'];
+    public const KINDS = ['program', 'bumper', 'station_id', 'promo', 'filler', 'advertisement'];
+    private const HISTORY_KEPT = 20;
 
     /** Each channel has one broadcaster-managed series, named after the channel. */
     private static function seriesPath(string $workspace, array $channel): string
@@ -37,7 +39,15 @@ final class Studio
             'videos' => array_map(static fn (array $e) => [
                 'id' => $e['id'], 'title' => $e['title'], 'duration' => $e['duration'],
                 'url' => $e['source']['url'] ?? null, 'rights' => $e['rights']['status'] ?? null,
+                'provider' => $e['source']['provider'] ?? null, 'status' => $e['status'] ?? null,
+                'kind' => $e['kind'] ?? 'program', 'tags' => $e['tags'] ?? [], 'description' => $e['description'] ?? '',
             ], $series['episodes'] ?? []),
+            'history' => self::history("$ws/channels/{$channel['slug']}"),
+            'scheduled' => Db::all('SELECT id, publish_at, error FROM scheduled_publishes WHERE channel_id = ? AND done_at IS NULL ORDER BY publish_at', [$channel['id']]),
+            'branding' => array_intersect_key(
+                self::readJson("$ws/channels/{$channel['slug']}/meta.json") ?? [],
+                array_flip(['name', 'description', 'category', 'tags', 'editorial_statement', 'programmer', 'logo']),
+            ),
             'blocks' => $programming['blocks'] ?? [],
             'viewers' => $viewers,
             'on_air' => is_file("$ws/channels/{$channel['slug']}/schedule.json"),
@@ -47,22 +57,121 @@ final class Studio
     public static function addVideo(array $user, array $body): array
     {
         $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'media.edit');
-        $title = Input::string($body, 'title', 300);
-        $url = Input::httpUrl(Input::string($body, 'url', 1000));
-        $duration = $body['duration'] ?? null;
-        if (!is_numeric($duration) || $duration < 10 || $duration > 43200) {
+        $episode = self::episode($user, $body);
+        self::append($user, $channel, [$episode]);
+        return ['id' => $episode['id']];
+    }
+
+    /** Bulk add. Each entry needs its own rights basis and attestation; all or nothing. */
+    public static function importVideos(array $user, array $body): array
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'media.edit');
+        $videos = $body['videos'] ?? null;
+        if (!is_array($videos) || $videos === [] || count($videos) > 200) {
+            throw new ApiError('videos must be a list of 1 to 200 entries.');
+        }
+        $episodes = [];
+        foreach (array_values($videos) as $i => $video) {
+            try {
+                $episodes[] = self::episode($user, is_array($video) ? $video : []);
+            } catch (ApiError $e) {
+                throw new ApiError('Entry ' . ($i + 1) . ': ' . $e->getMessage(), $e->status);
+            }
+        }
+        self::append($user, $channel, $episodes);
+        return ['added' => count($episodes)];
+    }
+
+    /** Lists the playable files of one Internet Archive item, for the broadcaster
+     *  to choose from. Only archive.org is contacted. Being hosted there is not
+     *  permission: the rights attestation is still required to add them. */
+    public static function lookupArchive(array $user, array $body): array
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'media.edit');
+        $org = Db::one('SELECT * FROM organizations WHERE id = ?', [$channel['org_id']]);
+        RateLimit::hit('import:' . $org['id'], Orgs::limits($org)['imports_per_day'], 86400);
+        $identifier = Input::string($body, 'identifier', 200);
+        if (preg_match('#^(?:https://archive\.org/(?:details|metadata)/)?([A-Za-z0-9_.\-]+)/?$#', $identifier, $m) !== 1) {
+            throw new ApiError('Give an archive.org item identifier or details URL.');
+        }
+        require_once __DIR__ . '/../../ia-import/src/ArchiveMetadataClient.php';
+        $result = (new ArchiveMetadataClient(timeoutSeconds: 20))->fetchMany([$m[1]])[$m[1]] ?? null;
+        $raw = $result['raw'] ?? null;
+        if (!is_array($raw) || empty($raw['files'])) {
+            throw new ApiError('That item could not be read from archive.org.', 502);
+        }
+        $files = [];
+        foreach ($raw['files'] as $f) {
+            $name = (string) ($f['name'] ?? '');
+            if (preg_match('/\.(mp4|webm)$/i', $name) !== 1) {
+                continue;
+            }
+            $length = (string) ($f['length'] ?? '');
+            $seconds = str_contains($length, ':')
+                ? array_reduce(explode(':', $length), static fn ($sum, $part) => $sum * 60 + (float) $part, 0)
+                : (float) $length;
+            $files[] = [
+                'title' => (string) ($f['title'] ?? pathinfo($name, PATHINFO_FILENAME)),
+                'url' => 'https://archive.org/download/' . rawurlencode($m[1]) . '/' . implode('/', array_map('rawurlencode', explode('/', $name))),
+                'duration' => (int) round($seconds),
+            ];
+            if (count($files) >= 200) {
+                break;
+            }
+        }
+        return ['title' => (string) ($raw['metadata']['title'] ?? $m[1]), 'license' => (string) ($raw['metadata']['licenseurl'] ?? ''), 'files' => $files];
+    }
+
+    private static function duration(mixed $value): int
+    {
+        if (!is_numeric($value) || $value < 10 || $value > 43200) {
             throw new ApiError('Duration must be between 10 seconds and 12 hours.');
         }
+        return (int) round((float) $value);
+    }
+
+    private static function tags(mixed $value): array
+    {
+        if (is_string($value)) {
+            $value = explode(',', $value);
+        }
+        if (!is_array($value)) {
+            return [];
+        }
+        $tags = [];
+        foreach ($value as $tag) {
+            $tag = is_string($tag) ? mb_substr(trim($tag), 0, 40) : '';
+            if ($tag !== '') {
+                $tags[mb_strtolower($tag)] = $tag;
+            }
+        }
+        return array_slice(array_values($tags), 0, 20);
+    }
+
+    private static function kind(mixed $value): string
+    {
+        if (!in_array($value, self::KINDS, true)) {
+            throw new ApiError('Unknown media type.');
+        }
+        return $value;
+    }
+
+    private static function episode(array $user, array $body): array
+    {
+        $title = Input::string($body, 'title', 300);
+        $url = Input::httpUrl(Input::string($body, 'url', 1000));
+        $duration = self::duration($body['duration'] ?? null);
         $rights = $body['rights_status'] ?? '';
         if (!in_array($rights, self::RIGHTS, true) || ($body['rights_attested'] ?? null) !== true) {
             throw new ApiError('Choose the rights basis and confirm you may broadcast this video.');
         }
-        $source = self::source($url);
-        $id = 'v-' . bin2hex(random_bytes(8));
-        $episode = [
-            'id' => $id, 'title' => $title, 'duration' => (int) round((float) $duration),
-            'status' => 'approved', // the broadcaster's editorial decision; platform review is channels.review_state
-            'source' => $source,
+        return [
+            'id' => 'v-' . bin2hex(random_bytes(8)), 'title' => $title, 'duration' => $duration,
+            'description' => Input::string($body, 'description', 2000, false),
+            'kind' => self::kind($body['kind'] ?? 'program'),
+            'tags' => self::tags($body['tags'] ?? []),
+            'status' => 'approved', // the broadcaster's editorial decision; platform review is separate
+            'source' => Providers::source($url, ($body['live'] ?? false) === true),
             'rights' => ['status' => $rights, 'notes' => Input::string($body, 'rights_notes', 1000, false)],
             'provenance' => [
                 'source_url' => $url,
@@ -71,17 +180,27 @@ final class Studio
                 'attested_at' => gmdate('c'),
             ],
         ];
+    }
 
-        // New media on an approved channel must be reviewed before it is public again.
+    /** New media on an approved channel must be reviewed before it is public again. */
+    private static function delist(array $channel): void
+    {
         Db::run("UPDATE channels SET review_state = 'submitted' WHERE id = ? AND review_state = 'approved'", [$channel['id']]);
-        Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $episode): void {
+    }
+
+    private static function append(array $user, array $channel, array $new): void
+    {
+        self::delist($channel);
+        Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $new): void {
             $path = self::seriesPath($ws, $channel);
             $series = self::readJson($path) ?? ['schema_version' => 1, 'id' => $channel['slug'], 'title' => $channel['name'], 'episodes' => []];
-            if (count($series['episodes']) >= self::MAX_EPISODES) {
+            if (count($series['episodes']) + count($new) > self::MAX_EPISODES) {
                 throw new ApiError('Video limit reached for this channel.', 403);
             }
-            $episode['episode_number'] = count($series['episodes']) + 1;
-            $series['episodes'][] = $episode;
+            foreach ($new as $episode) {
+                $episode['episode_number'] = count($series['episodes']) + 1;
+                $series['episodes'][] = $episode;
+            }
             admin_atomic_write_json($path, $series);
             $catalogPath = "$ws/channels/{$channel['slug']}/catalog.json";
             $catalog = self::readJson($catalogPath) ?? ['schema_version' => 2, 'title' => $channel['name'], 'items' => []];
@@ -91,24 +210,70 @@ final class Studio
                 admin_atomic_write_json($catalogPath, $catalog);
             }
         });
-        Audit::log('media.add', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$id");
-        return ['id' => $id];
+        foreach ($new as $episode) {
+            Audit::log('media.add', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:{$episode['id']}");
+        }
     }
 
-    /** Provider metadata from a URL, without contacting it. */
-    private static function source(string $url): array
+    /** Edits, enables/disables or deletes one or many videos. The media URL
+     *  itself cannot change: delete and add, so it is reviewed as new media. */
+    public static function updateVideos(array $user, array $body): array
     {
-        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
-        if (preg_match('/(^|\.)(youtube\.com|youtu\.be)$/', $host)) {
-            if (preg_match('#(?:youtu\.be/|[?&]v=|/embed/|/shorts/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])#', $url, $m) !== 1) {
-                throw new ApiError('That YouTube link has no video id.');
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'media.edit');
+        $ids = $body['video_ids'] ?? null;
+        if (!is_array($ids) || $ids === [] || count($ids) > self::MAX_EPISODES || array_filter($ids, 'is_string') !== $ids) {
+            throw new ApiError('video_ids must list the videos to change.');
+        }
+        $delete = ($body['delete'] ?? false) === true;
+        $changes = [];
+        foreach (['title' => 300, 'description' => 2000] as $field => $max) {
+            if (array_key_exists($field, $body)) {
+                $changes[$field] = Input::string($body, $field, $max, $field === 'title');
             }
-            return ['provider' => 'youtube', 'video_id' => $m[1], 'url' => "https://www.youtube.com/watch?v={$m[1]}"];
         }
-        if (preg_match('/\.(mp4|m4v|webm)$/i', (string) parse_url($url, PHP_URL_PATH)) !== 1) {
-            throw new ApiError('Use a YouTube link or a direct .mp4 or .webm file URL.');
+        if (array_key_exists('duration', $body)) {
+            $changes['duration'] = self::duration($body['duration']);
         }
-        return ['provider' => 'html5', 'url' => $url];
+        if (array_key_exists('tags', $body)) {
+            $changes['tags'] = self::tags($body['tags']);
+        }
+        if (array_key_exists('kind', $body)) {
+            $changes['kind'] = self::kind($body['kind']);
+        }
+        if (array_key_exists('status', $body)) {
+            if (!in_array($body['status'], ['approved', 'disabled'], true)) {
+                throw new ApiError('status must be approved or disabled.');
+            }
+            $changes['status'] = $body['status'];
+        }
+        if (isset($changes['title']) || isset($changes['description']) || ($changes['status'] ?? null) === 'approved') {
+            self::delist($channel);
+        }
+        $changed = Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $ids, $delete, $changes): int {
+            $path = self::seriesPath($ws, $channel);
+            $series = self::readJson($path) ?? ['episodes' => []];
+            $wanted = array_flip($ids);
+            $n = 0;
+            $kept = [];
+            foreach ($series['episodes'] as $e) {
+                if (isset($wanted[$e['id']])) {
+                    $n++;
+                    if ($delete) {
+                        continue;
+                    }
+                    $e = array_merge($e, $changes);
+                }
+                $kept[] = $e;
+            }
+            if ($n === 0) {
+                throw new ApiError('No such video.', 404);
+            }
+            $series['episodes'] = $kept;
+            admin_atomic_write_json($path, $series);
+            return $n;
+        });
+        Audit::log($delete ? 'media.delete' : 'media.update', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$changed");
+        return ['changed' => $changed];
     }
 
     /** Replaces the recurring blocks, using the same validation as the operator UI. */
@@ -165,6 +330,7 @@ final class Studio
                     error_log('curtv publish: ' . $run['stderr']);
                     throw new ApiError('Publishing failed; check the programming blocks.');
                 }
+                self::snapshot($dir);
                 return ['mode' => 'programmed'];
             }
             if (($series['episodes'] ?? []) === []) {
@@ -175,7 +341,12 @@ final class Studio
                 // An imported, hand-built lineup: never replace it with a loop.
                 throw new ApiError('This channel has an imported schedule. Add programming blocks to publish it.');
             }
-            admin_atomic_write_json("$dir/schedule.json", self::loopSchedule($channel['name'], $series['episodes']));
+            $schedule = self::loopSchedule($channel['name'], $series['episodes']);
+            if ($schedule['blocks'][0]['items'] === []) {
+                throw new ApiError('Every video is disabled.');
+            }
+            admin_atomic_write_json("$dir/schedule.json", $schedule);
+            self::snapshot($dir);
             return ['mode' => 'loop'];
         });
         Audit::log('channel.publish', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
@@ -192,11 +363,126 @@ final class Studio
             }
             $items[] = [
                 'type' => 'video', 'id' => $e['id'], 'start' => $at, 'duration' => $e['duration'], 'title' => $e['title'],
-                'media_url' => $e['source']['provider'] === 'html5' ? $e['source']['url'] : null,
-                'source_url' => $e['source']['url'], 'source' => $e['source'],
+                'media_url' => Providers::mediaUrl($e['source']), 'source_url' => $e['source']['url'], 'source' => $e['source'],
             ];
             $at += $e['duration'];
         }
         return ['_studio' => 'loop', 'schema_version' => 2, 'channel' => $name, 'blocks' => [['block' => 1, 'type' => 'normal', 'duration' => $at, 'items' => $items]]];
+    }
+
+    private static function snapshot(string $dir): void
+    {
+        if (!is_dir("$dir/history")) {
+            mkdir("$dir/history", 0770);
+        }
+        copy("$dir/schedule.json", "$dir/history/" . time() . '-' . bin2hex(random_bytes(3)) . '.json');
+        $all = glob("$dir/history/*.json") ?: [];
+        sort($all);
+        foreach (array_slice($all, 0, max(0, count($all) - self::HISTORY_KEPT)) as $old) {
+            unlink($old);
+        }
+    }
+
+    private static function history(string $dir): array
+    {
+        $all = glob("$dir/history/*.json") ?: [];
+        rsort($all);
+        return array_map(static fn (string $f) => ['version' => basename($f, '.json'), 'published_at' => (int) basename($f)], $all);
+    }
+
+    public static function rollback(array $user, array $body): array
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'publish');
+        $version = $body['version'] ?? null;
+        if (!is_string($version) || preg_match('/^\d+-[0-9a-f]{6}$/', $version) !== 1) {
+            throw new ApiError('Unknown version.', 404);
+        }
+        Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $version): void {
+            $dir = "$ws/channels/{$channel['slug']}";
+            $schedule = self::readJson("$dir/history/$version.json") ?? throw new ApiError('Unknown version.', 404);
+            admin_atomic_write_json("$dir/schedule.json", $schedule);
+        });
+        Audit::log('channel.rollback', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$version");
+        return ['version' => $version];
+    }
+
+    /** Queues a publish for later; server/tools/cron.php runs it. */
+    public static function schedulePublish(array $user, array $body): array
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'publish');
+        $at = strtotime((string) Input::string($body, 'publish_at', 40));
+        if ($at === false || $at < time() + 60 || $at > time() + 90 * 86400) {
+            throw new ApiError('Choose a time between one minute and 90 days from now (include a timezone).');
+        }
+        if ((int) Db::one('SELECT COUNT(*) AS n FROM scheduled_publishes WHERE channel_id = ? AND done_at IS NULL', [$channel['id']])['n'] >= 10) {
+            throw new ApiError('Too many pending publishes.', 403);
+        }
+        Db::run('INSERT INTO scheduled_publishes (channel_id, created_by, publish_at) VALUES (?, ?, ?)', [$channel['id'], $user['id'], $at]);
+        Audit::log('channel.publish_scheduled', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
+        return ['id' => Db::lastId(), 'publish_at' => $at];
+    }
+
+    public static function cancelPublish(array $user, array $body): void
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'publish');
+        Db::run('DELETE FROM scheduled_publishes WHERE id = ? AND channel_id = ? AND done_at IS NULL', [(int) ($body['id'] ?? 0), $channel['id']]);
+    }
+
+    /** Run from cron. Permission is re-checked as the person who queued it. */
+    public static function runDuePublishes(): int
+    {
+        $due = Db::all(
+            'SELECT p.id, p.created_by, c.public_id FROM scheduled_publishes p JOIN channels c ON c.id = p.channel_id WHERE p.done_at IS NULL AND p.publish_at <= ? ORDER BY p.publish_at LIMIT 50',
+            [time()],
+        );
+        foreach ($due as $job) {
+            // Claim first so overlapping cron runs do not publish twice.
+            if (Db::run('UPDATE scheduled_publishes SET done_at = ? WHERE id = ? AND done_at IS NULL', [time(), $job['id']])->rowCount() !== 1) {
+                continue;
+            }
+            try {
+                $user = Db::one('SELECT * FROM users WHERE id = ? AND disabled_at IS NULL', [$job['created_by']])
+                    ?? throw new ApiError('The account that queued this publish is disabled.');
+                self::publish($user, ['channel_id' => $job['public_id']]);
+            } catch (Throwable $e) {
+                Db::run('UPDATE scheduled_publishes SET error = ? WHERE id = ?', [mb_substr($e->getMessage(), 0, 250), $job['id']]);
+                error_log('curtv scheduled publish: ' . $e->getMessage());
+            }
+        }
+        return count($due);
+    }
+
+    /** Overlaps and gaps in the recurring blocks. */
+    public static function checkSchedule(array $user, array $body): array
+    {
+        $channel = Channels::authorize($user, $body['channel_id'] ?? null, 'schedule.edit');
+        $programming = self::readJson(Orgs::workspace($channel['org_public_id']) . "/channels/{$channel['slug']}/programming.json");
+        return ScheduleCheck::analyze($programming['blocks'] ?? []);
+    }
+
+    /** Copies the recurring blocks (and the series they use) between two channels of one organization. */
+    public static function copyProgramming(array $user, array $body): array
+    {
+        $to = Channels::authorize($user, $body['channel_id'] ?? null, 'schedule.edit');
+        $from = Channels::authorize($user, $body['from_channel_id'] ?? null, 'channel.view');
+        if ($to['org_id'] !== $from['org_id'] || $to['id'] === $from['id']) {
+            throw new ApiError('Choose another channel of the same organization.');
+        }
+        self::delist($to);
+        $blocks = Orgs::withLock($to['org_public_id'], static function (string $ws) use ($from, $to): int {
+            $source = self::readJson("$ws/channels/{$from['slug']}/programming.json") ?? throw new ApiError('That channel has no recurring blocks.');
+            $catalogPath = "$ws/channels/{$to['slug']}/catalog.json";
+            $catalog = self::readJson($catalogPath) ?? ['schema_version' => 2, 'title' => $to['name'], 'items' => []];
+            foreach (array_unique(array_column($source['blocks'], 'series_id')) as $seriesId) {
+                $ref = "../../series/$seriesId/series.json";
+                if (!in_array($ref, array_column($catalog['series'] ?? [], 'ref'), true)) {
+                    $catalog['series'][] = ['ref' => $ref];
+                }
+            }
+            admin_atomic_write_json($catalogPath, $catalog);
+            admin_atomic_write_json("$ws/channels/{$to['slug']}/programming.json", $source);
+            return count($source['blocks']);
+        });
+        return ['blocks' => $blocks];
     }
 }

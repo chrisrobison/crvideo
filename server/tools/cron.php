@@ -1,0 +1,23 @@
+<?php
+// Periodic jobs. Run every minute from cron:  * * * * * php /path/server/tools/cron.php
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    exit(1);
+}
+require __DIR__ . '/../app/bootstrap.php';
+
+$jobs = ['scheduled publishes' => static fn (): int => Studio::runDuePublishes()];
+$failed = false;
+foreach ($jobs as $name => $job) {
+    try {
+        $n = $job();
+        if ($n > 0) {
+            fwrite(STDOUT, "$name: $n\n");
+        }
+    } catch (Throwable $e) {
+        fwrite(STDERR, "$name failed: {$e->getMessage()}\n");
+        $failed = true;
+    }
+}
+exit($failed ? 1 : 0);

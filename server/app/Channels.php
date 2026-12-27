@@ -48,6 +48,28 @@ final class Channels
         });
     }
 
+    /** Removes a channel. Its files are moved aside, not erased, so it can be recovered. */
+    public static function delete(array $user, array $body): void
+    {
+        $channel = self::authorize($user, $body['channel_id'] ?? null, 'channel.create');
+        if (($body['confirm_name'] ?? null) !== $channel['name']) {
+            throw new ApiError('Type the channel name to confirm deletion.');
+        }
+        Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel): void {
+            $trash = "$ws/trash/{$channel['slug']}-" . time();
+            if (!is_dir($trash)) {
+                mkdir($trash, 0770, true);
+            }
+            foreach (['channels', 'series'] as $kind) {
+                if (is_dir("$ws/$kind/{$channel['slug']}")) {
+                    rename("$ws/$kind/{$channel['slug']}", "$trash/$kind");
+                }
+            }
+        });
+        Db::run('DELETE FROM channels WHERE id = ?', [$channel['id']]);
+        Audit::log('channel.delete', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
+    }
+
     public static function listForUser(array $user): array
     {
         return array_map(static fn (array $c) => [

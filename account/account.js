@@ -38,7 +38,9 @@ function form(title, fields, submitLabel, onSubmit) {
   for (const [name, label, spec = {}] of fields) {
     const input = Array.isArray(spec)
       ? el("select", { name }, ...spec.map((v) => el("option", { value: v }, v.replaceAll("_", " "))))
-      : el("input", { name, required: spec.required !== false, ...spec });
+      : spec.type === "textarea"
+        ? el("textarea", { name, rows: spec.rows || 3, required: spec.required !== false, value: spec.value || "" })
+        : el("input", { name, required: spec.required !== false, ...spec });
     if (Array.isArray(spec)) input.setAttribute("aria-label", label); // else its options join the name
     inputs[name] = input;
     node.append(input.type === "checkbox" ? el("label", {}, input, label) : el("label", {}, label, input));
@@ -103,22 +105,89 @@ function channelCard(c) {
     const d = await request(`../api/studio.php?action=channel&id=${encodeURIComponent(c.id)}`);
     const reload = async (message) => { await open(); say(message); };
     const send = (action, data = {}) => studio(action, { channel_id: c.id, ...data });
+    const canEdit = c.role !== "programmer";
+    const filter = el("input", { type: "search", placeholder: "Search videos by title or tag", ariaLabel: "Search videos" });
+    const rows = d.videos.map((v) => {
+      const change = (data, message) => async () => { await send("update_videos", { video_ids: [v.id], ...data }); await reload(message); };
+      const li = el("li", {},
+        `${v.title} (${v.duration}s · ${v.kind.replaceAll("_", " ")} · ${v.provider}${v.status === "approved" ? "" : " · disabled"}) `,
+        v.provider === "external" ? el("em", {}, "Viewers are linked to the service; it does not play on CURTV. ") : null,
+        canEdit ? button(v.status === "approved" ? "Disable" : "Enable", change({ status: v.status === "approved" ? "disabled" : "approved" }, "Saved. Publish to apply."), true) : null,
+        canEdit ? button("Delete", change({ delete: true }, "Deleted. Publish to apply."), true) : null,
+        canEdit ? el("details", {}, el("summary", {}, "Edit"), form(`Edit ${v.title}`, [
+          ["title", "Title", { value: v.title }],
+          ["description", "Description", { type: "textarea", value: v.description, required: false }],
+          ["tags", "Tags (comma separated)", { value: v.tags.join(", "), required: false }],
+          ["duration", "Length in seconds", { type: "number", min: 10, max: 43200, value: v.duration }],
+        ], "Save", async (f) => { await send("update_videos", { video_ids: [v.id], ...f, duration: Number(f.duration) }); await reload("Saved. Publish to apply."); })) : null,
+      );
+      li.dataset.search = `${v.title} ${v.tags.join(" ")}`.toLowerCase();
+      return li;
+    });
+    filter.oninput = () => rows.forEach((li) => { li.hidden = !li.dataset.search.includes(filter.value.toLowerCase()); });
     const parts = [
       el("h3", {}, "Videos"),
-      el("ul", {}, ...d.videos.map((v) => el("li", {}, `${v.title} (${v.duration}s)`))),
+      d.videos.length > 5 ? filter : null,
+      el("ul", {}, ...rows),
+      button("Export list (JSON)", async () => {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(d.videos, null, 2)], { type: "application/json" }));
+        el("a", { href: url, download: `${c.name}-videos.json` }).click();
+        URL.revokeObjectURL(url);
+      }, true),
     ];
     if (c.role !== "programmer") {
       parts.push(form("Add a video", [
         ["title", "Title"],
-        ["url", "YouTube link or direct .mp4 / .webm URL", { type: "url" }],
+        ["url", "YouTube, .mp4, .webm, .m3u8 or .mpd URL, or a subscription title link", { type: "url" }],
+        ["kind", "Type", ["program", "bumper", "station_id", "promo", "filler", "advertisement"]],
+        ["live", "This is a live stream", { type: "checkbox", required: false }],
         ["duration", "Length in seconds", { type: "number", min: 10, max: 43200 }],
         ["rights_status", "Rights basis", ["own_work", "creator_permission", "licensed", "public_domain"]],
         ["rights_holder", "Rights holder", { required: false }],
         ["rights_attested", "I have the right to broadcast this video", { type: "checkbox" }],
       ], "Add video", async (v) => { await send("add_video", { ...v, duration: Number(v.duration) }); await reload("Video added. Publish to put it on air."); }));
+      const found = el("div");
+      parts.push(el("details", {}, el("summary", {}, "Import from the Internet Archive or a JSON list"),
+        form("Internet Archive item", [["identifier", "Item identifier or details URL"]], "Look up", async (v) => {
+          const r = await send("lookup_archive", v);
+          const boxes = r.files.map((file) => ({ file, box: el("input", { type: "checkbox" }) }));
+          found.replaceChildren(
+            el("p", {}, `${r.title}. License stated by the uploader: ${r.license || "none"}. Being on the Archive is not permission.`),
+            ...boxes.map(({ file, box }) => el("label", {}, box, `${file.title} (${file.duration}s)`)),
+            form("Add the selected files", [
+              ["rights_status", "Rights basis", ["public_domain", "licensed", "creator_permission", "own_work"]],
+              ["rights_attested", "I have the right to broadcast these", { type: "checkbox" }],
+            ], "Add", async (rights) => {
+              await send("import_videos", { videos: boxes.filter((x) => x.box.checked).map((x) => ({ ...x.file, ...rights })) });
+              await reload("Imported. Publish to put them on air.");
+            }),
+          );
+        }),
+        found,
+        form("JSON list", [["json", "Entries with title, url, duration, rights_status, rights_attested", { type: "textarea" }]], "Import",
+          async (v) => { const r = await send("import_videos", { videos: JSON.parse(v.json) }); await reload(`Imported ${r.added}.`); }),
+      ));
     }
     if (c.role !== "media_manager") {
-      parts.push(button("Publish", async () => { await send("publish"); await reload("Published."); }));
+      parts.push(
+        button("Publish", async () => { await send("publish"); await reload("Published."); }),
+        button("Check for gaps and overlaps", async () => {
+          const r = await send("check_schedule");
+          say([
+            r.conflicts.length ? `Overlaps: ${r.conflicts.map((x) => `${x.blocks.join(" and ")} at ${x.at}`).join("; ")}.` : "No overlaps.",
+            r.gaps.length ? `Gaps: ${r.gaps.map((x) => `${x.from} to ${x.to}`).join("; ")}.` : "No gaps.",
+            ...r.notes,
+          ].join(" "));
+        }, true),
+        el("details", {}, el("summary", {}, "Publish later, or go back to an earlier version"),
+          form("Schedule a publish", [["publish_at", "When (your local time)", { type: "datetime-local" }]], "Schedule",
+            async (v) => { await send("schedule_publish", { publish_at: new Date(v.publish_at).toISOString() }); await reload("Scheduled."); }),
+          el("ul", {}, ...d.scheduled.map((job) => el("li", {}, `${new Date(job.publish_at * 1000).toLocaleString()} `,
+            button("Cancel", async () => { await send("cancel_publish", { id: job.id }); await reload("Cancelled."); }, true)))),
+          el("ul", {}, ...d.history.map((h, i) => el("li", {}, `Published ${new Date(h.published_at * 1000).toLocaleString()} `,
+            i ? button("Restore", async () => { await send("rollback", { version: h.version }); await reload("Restored."); }, true) : el("em", {}, "latest")))),
+        ),
+      );
     }
     if (c.role === "owner") {
       parts.push(
@@ -130,9 +199,37 @@ function channelCard(c) {
         form("Invite a viewer (private)", [EMAIL], "Invite", async (v) => { await send("add_viewer", v); await reload("Invited. They sign in with that address."); }),
         el("ul", {}, ...d.viewers.map((email) => el("li", {}, `${email} `, button("Remove", async () => { await send("remove_viewer", { email }); await reload("Removed."); }, true)))),
       );
-      parts.find((p) => p.tagName === "FORM" && p.querySelector("[name=visibility]")).querySelector("select").value = c.visibility;
+      parts.find((p) => p?.tagName === "FORM" && p.querySelector("[name=visibility]")).querySelector("select").value = c.visibility;
+      const b = d.branding;
+      const logo = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp", ariaLabel: "Logo file" });
+      logo.onchange = () => run(async () => {
+        const bytes = new Uint8Array(await logo.files[0].arrayBuffer());
+        await send("upload_logo", { data: btoa(Array.from(bytes, (x) => String.fromCharCode(x)).join("")) });
+        await reload("Logo saved.");
+      });
+      const embed = `<iframe src="${watchUrl(c.watch_key)}" width="640" height="360" allow="autoplay; fullscreen" allowfullscreen></iframe>`;
+      parts.push(
+        el("details", {}, el("summary", {}, "Branding and channel details"),
+          form("Channel details", [
+            ["name", "Channel name", { value: b.name || c.name }],
+            ["description", "Description", { type: "textarea", value: b.description, required: false }],
+            ["programmer", "Programmer", { value: b.programmer || "", required: false }],
+            ["editorial_statement", "Editorial philosophy", { type: "textarea", value: b.editorial_statement, required: false }],
+            ["category", "Category", { value: b.category || "", required: false }],
+            ["tags", "Tags (comma separated)", { value: (b.tags || []).join(", "), required: false }],
+            ["accent", "Accent colour", { type: "color", value: "#4dd8e6" }],
+          ], "Save", async (v) => { await send("update_channel", v); await start(); say("Saved."); }),
+          el("label", {}, "Logo (PNG, JPEG or WebP, up to 175 KB)", logo),
+        ),
+        el("details", {}, el("summary", {}, "Embed on your site"),
+          el("p", {}, "Visibility rules still apply: a private channel only plays for signed-in, invited viewers."),
+          el("code", {}, embed)),
+        el("details", {}, el("summary", {}, "Delete channel"),
+          form("Delete this channel", [["confirm_name", `Type "${c.name}" to confirm`]], "Delete",
+            async (v) => { await send("delete_channel", v); await start(); say("Channel deleted."); })),
+      );
     }
-    detail.replaceChildren(...parts);
+    detail.replaceChildren(...parts.filter(Boolean));
   };
   return el("div", {},
     el("h3", {}, c.name),

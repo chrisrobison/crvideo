@@ -13,3 +13,6 @@ require_once __DIR__ . '/Channels.php';
 require_once __DIR__ . '/Studio.php';
 require_once __DIR__ . '/Viewer.php';
 require_once __DIR__ . '/Context.php';
+require_once __DIR__ . '/Providers.php';
+require_once __DIR__ . '/ScheduleCheck.php';
+require_once __DIR__ . '/Branding.php';

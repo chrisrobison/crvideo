@@ -75,6 +75,16 @@ final class Viewer
         return null;
     }
 
+    /** The channel's uploaded logo, the only binary served. */
+    public static function logo(string $orgPublicId, string $slug, string $file): ?string
+    {
+        if (preg_match('/^logo-[0-9a-f]{12}\.(png|jpg|webp)$/', $file) !== 1 || preg_match('/^[a-z0-9][a-z0-9-]{0,99}$/', $slug) !== 1) {
+            return null;
+        }
+        $path = Orgs::workspace($orgPublicId) . "/channels/$slug/$file";
+        return is_file($path) ? $path : null;
+    }
+
     /**
      * A viewer-safe projection of one workspace file. $path is the part after
      * view.php/<key>/ and is matched against a fixed list, never joined as given.
@@ -103,7 +113,7 @@ final class Viewer
         if ($path === 'channels/c/meta.json') {
             $meta = $read("$dir/meta.json");
             return $meta === null ? null : ['name' => $channel['name']]
-                + array_intersect_key($meta, array_flip(['description', 'anchor', 'theme', 'fixAllCapsTitles']));
+                + array_intersect_key($meta, array_flip(['description', 'anchor', 'theme', 'fixAllCapsTitles', 'logo', 'category', 'tags', 'editorial_statement', 'programmer']));
         }
         $catalog = $read("$dir/catalog.json");
         if ($catalog === null) {

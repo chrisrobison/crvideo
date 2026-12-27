@@ -132,3 +132,28 @@ library. Members read workspace files through `view.php/o-<org id>/…`.
 Broadcasters cannot set speech or AI writer endpoints. Imports and announcement
 generation are limited per plan (`server/config/plans.php`). The Guide tab and the
 legacy demo schedule view still show the platform's public lineup and demo media.
+
+## Media, publishing and branding
+
+The account page manages each channel:
+
+- **Media**: add, edit, tag, disable, delete, bulk import (JSON), export, and an
+  Internet Archive item lookup. Types: program, bumper, station ID, promo, filler,
+  advertisement. A media URL cannot be changed in place; delete and add it.
+- **Formats**: YouTube, direct MP4/WebM, HLS, DASH, live streams (no seeking), and
+  title links to Netflix, Prime Video, Hulu and Disney+. Title links never play on
+  CURTV: viewers see a slate with a link. No third-party credentials are collected.
+  HLS and DASH use the browser where it can, else the libraries in `channels/vendor/`.
+  Remote streams must allow cross-origin requests from your site.
+- **Publishing**: publish now or later, restore any of the last 20 versions, and
+  check recurring blocks for overlaps and gaps. Later publishes need cron:
+
+  ```
+  * * * * * php /path/to/crvideo/server/tools/cron.php
+  ```
+
+- **Branding**: name, description, programmer, editorial philosophy, category,
+  tags, accent colour and a PNG/JPEG/WebP logo.
+- **Embedding**: copy the `<iframe>` snippet. Visibility rules still apply.
+- **Deleting a channel** moves its files to the workspace `trash/` folder. Nothing
+  purges it automatically.

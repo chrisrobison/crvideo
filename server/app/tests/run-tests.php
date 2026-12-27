@@ -93,7 +93,7 @@ final class Client
                 $this->cookies[$m[1]] = $m[2];
             }
         }
-        return ['status' => $status, 'body' => json_decode((string) $response, true), 'headers' => $http_response_header];
+        return ['status' => $status, 'body' => json_decode((string) $response, true), 'raw' => (string) $response, 'headers' => $http_response_header];
     }
 
     public function get(string $path): array
@@ -181,7 +181,7 @@ function on_air(?string $plan = null): array
 
 function studio(array $b, string $action, array $data = []): array
 {
-    return $b['c']->post('/api/studio.php', ['action' => $action, 'channel_id' => $b['channel']] + $data);
+    return $b['c']->post('/api/studio.php', ['action' => $action] + $data + ['channel_id' => $b['channel'] ?? null]);
 }
 
 function add_video(array $b, array $overrides = []): array
@@ -557,6 +557,81 @@ $tests['broadcasters cannot choose announcer endpoints or writers'] = static fun
     $free = on_air();
     $freeSlug = 'ch-' . substr($free['channel'], 0, 12);
     expect(403, $free['c']->post("/server/announcer-admin.php?org={$free['org']}", ['action' => 'generate_queue', 'channel_id' => $freeSlug]), 'no allowance on the free plan');
+};
+
+$tests['media can be edited, disabled, deleted and bulk imported by its owner only'] = static function (): void {
+    $a = on_air();
+    $b = on_air();
+    $rights = ['rights_status' => 'own_work', 'rights_attested' => true];
+    $added = expect(200, studio($a, 'import_videos', ['channel_id' => $a['channel'], 'videos' => [
+        ['title' => 'HLS', 'url' => 'https://cdn.example.test/a/index.m3u8', 'duration' => 60, 'kind' => 'promo', 'tags' => 'x, y'] + $rights,
+        ['title' => 'On Netflix', 'url' => 'https://www.netflix.com/title/1', 'duration' => 5400] + $rights,
+        ['title' => 'Live desk', 'url' => 'https://live.example.test/s.m3u8', 'duration' => 3600, 'live' => true] + $rights,
+    ]]), 'import');
+    check($added['added'] === 3, 'three added');
+    expect(400, studio($a, 'import_videos', ['channel_id' => $a['channel'], 'videos' => [['title' => 'ok', 'url' => 'https://e.test/a.mp4', 'duration' => 60] + $rights, ['title' => 'no rights', 'url' => 'https://e.test/b.mp4', 'duration' => 60]]]), 'all or nothing');
+    $videos = expect(200, $a['c']->get("/api/studio.php?action=channel&id={$a['channel']}"), 'list')['videos'];
+    check(count($videos) === 4 && array_column($videos, 'provider') === ['html5', 'hls', 'external', 'live'], json_encode(array_column($videos, 'provider')));
+    expect(404, studio($b, 'update_videos', ['channel_id' => $a['channel'], 'video_ids' => [$videos[0]['id']], 'delete' => true]), 'cross-tenant delete');
+    expect(404, studio($b, 'update_videos', ['channel_id' => $b['channel'], 'video_ids' => [$videos[0]['id']], 'delete' => true]), 'foreign video id');
+    expect(200, studio($a, 'update_videos', ['channel_id' => $a['channel'], 'video_ids' => [$videos[0]['id']], 'status' => 'disabled']), 'disable');
+    expect(200, studio($a, 'publish', ['channel_id' => $a['channel']]), 'publish');
+    visibility($a, 'unlisted');
+    $items = expect(200, view(client(), $a['share'], 'channels/c/schedule.json'), 'schedule')['blocks'][0]['items'];
+    check(array_column($items, 'title') === ['HLS', 'On Netflix', 'Live desk'] && $items[1]['media_url'] === null && $items[2]['source']['provider'] === 'live', json_encode($items));
+    expect(200, studio($a, 'update_videos', ['channel_id' => $a['channel'], 'video_ids' => [$videos[1]['id'], $videos[2]['id']], 'delete' => true]), 'bulk delete');
+    check(count(expect(200, $a['c']->get("/api/studio.php?action=channel&id={$a['channel']}"), 'list')['videos']) === 2, 'two left');
+};
+
+$tests['publishes can be rolled back and scheduled'] = static function (): void {
+    $a = on_air();
+    expect(200, add_video($a, ['title' => 'Second']), 'second');
+    expect(200, studio($a, 'publish', ['channel_id' => $a['channel']]), 'publish');
+    $history = expect(200, $a['c']->get("/api/studio.php?action=channel&id={$a['channel']}"), 'list')['history'];
+    check(count($history) === 2, 'two versions');
+    $titles = static fn (): array => array_column(expect(200, $a['c']->get("/view.php/{$a['channel']}/channels/c/schedule.json"), 's')['blocks'][0]['items'], 'title');
+    $lengths = [];
+    foreach ($history as $h) {
+        expect(200, studio($a, 'rollback', ['channel_id' => $a['channel'], 'version' => $h['version']]), 'rollback');
+        $lengths[] = count($titles());
+    }
+    sort($lengths);
+    check($lengths === [1, 2], 'each version restores');
+    expect(404, studio($a, 'rollback', ['channel_id' => $a['channel'], 'version' => '../../x']), 'bad version');
+    expect(400, studio($a, 'schedule_publish', ['channel_id' => $a['channel'], 'publish_at' => '2001-01-01T00:00:00Z']), 'past');
+    expect(200, studio($a, 'schedule_publish', ['channel_id' => $a['channel'], 'publish_at' => gmdate('c', time() + 3600)]), 'schedule');
+    Db::run('UPDATE scheduled_publishes SET publish_at = ?', [time() - 1]);
+    check(Studio::runDuePublishes() === 1 && Studio::runDuePublishes() === 0, 'runs once');
+    $job = Db::one('SELECT * FROM scheduled_publishes ORDER BY id DESC LIMIT 1');
+    check($job['done_at'] !== null && $job['error'] === null, (string) $job['error']);
+};
+
+$tests['schedule checks find overlaps and gaps'] = static function (): void {
+    $block = static fn (string $id, string $time, int $duration) => ['id' => $id, 'duration' => $duration, 'recurrence' => ['frequency' => 'daily', 'time' => $time, 'timezone' => 'UTC']];
+    $full = ScheduleCheck::analyze([$block('am', '00:00', 43200), $block('pm', '12:00', 43200)]);
+    check($full['conflicts'] === [] && $full['gaps'] === [], json_encode($full));
+    $bad = ScheduleCheck::analyze([$block('a', '00:00', 7200), $block('b', '01:00', 3600)]);
+    check(count($bad['conflicts']) === 7 && $bad['gaps'][0] === ['from' => 'Mon 02:00', 'to' => 'Tue 00:00'], json_encode($bad));
+};
+
+$tests['branding and logos are validated, and deleting a channel is owner-only'] = static function (): void {
+    $a = on_air();
+    visibility($a, 'unlisted');
+    expect(200, studio($a, 'update_channel', ['channel_id' => $a['channel'], 'name' => 'Owl TV', 'description' => 'Late films', 'accent' => '#ff0000']), 'details');
+    expect(400, studio($a, 'update_channel', ['channel_id' => $a['channel'], 'accent' => 'red;}']), 'bad colour');
+    expect(400, studio($a, 'upload_logo', ['channel_id' => $a['channel'], 'data' => base64_encode('<svg onload=alert(1)>')]), 'svg');
+    $png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    $logo = expect(200, studio($a, 'upload_logo', ['channel_id' => $a['channel'], 'data' => $png]), 'logo')['logo'];
+    $meta = expect(200, view(client(), $a['share'], 'channels/c/meta.json'), 'meta');
+    check($meta['name'] === 'Owl TV' && $meta['logo'] === $logo && $meta['theme'] === ['accent' => '#ff0000'], json_encode($meta));
+    $image = client()->get("/view.php/{$a['share']}/channels/c/$logo");
+    check($image['status'] === 200 && str_starts_with($image['raw'] ?? '', "\x89PNG"), 'logo served');
+    $b = broadcaster();
+    expect(404, studio($b, 'delete_channel', ['channel_id' => $a['channel'], 'confirm_name' => 'Owl TV']), 'cross-tenant');
+    expect(400, studio($a, 'delete_channel', ['channel_id' => $a['channel'], 'confirm_name' => 'wrong']), 'confirm');
+    expect(200, studio($a, 'delete_channel', ['channel_id' => $a['channel'], 'confirm_name' => 'Owl TV']), 'delete');
+    expect(404, view(client(), $a['share'], 'channels/c/schedule.json'), 'gone');
+    check(count(glob(Orgs::workspace($a['org']) . '/trash/*') ?: []) === 1, 'files kept aside');
 };
 
 $filter = $argv[1] ?? '';
