@@ -15,6 +15,7 @@
 // metadata and may reference external series.json files; see
 // catalog-resolver.js.
 
+import { applyLineup, savedLineup } from "./lineup.js";
 import { fetchJson, resolveCatalog } from "./catalog-resolver.js";
 import {
   Html5PlayerAdapter, YouTubePlayerAdapter, ContinuityRenderer, BumpRenderer,
@@ -294,9 +295,66 @@ export function nextProgram(tl, t = now()) {
 
 // ---------- channels ----------
 
-export async function listChannels() {
+/** This site's own channels, ignoring the viewer's lineup. */
+export async function listHouseChannels() {
   const { channels } = await fetchJson(new URL("channels.php", CHANNELS_URL));
   return channels || [];
+}
+
+let defaultLineup = null;
+function regionalDefault() {
+  const region = /-([A-Z]{2})\b/.exec(globalThis.navigator?.language || "")?.[1] || "";
+  defaultLineup ??= fetchJson(new URL(`../api/catalog.php?action=default&region=${region}`, APP_CHANNELS_URL))
+    .then((r) => r.lineup?.channels || null)
+    .catch(() => null); // no accounts backend: show every channel
+  return defaultLineup;
+}
+
+async function sharedMeta(id) {
+  try {
+    const base = new URL(`../view.php/${id.slice(2)}/channels/c/`, APP_CHANNELS_URL);
+    return { id, ...(await fetchJson(new URL("meta.json", base))) };
+  } catch {
+    return null; // no longer available
+  }
+}
+
+/** The channels the guide and remote show: the viewer's lineup (see lineup.js). */
+export async function listChannels() {
+  const house = await listHouseChannels();
+  if (studioOrg) return house;
+  const mine = savedLineup();
+  return applyLineup(house, mine?.channels ?? await regionalDefault(), sharedMeta, mine !== null);
+}
+
+// Media taken down by CURTV also stops on this site's own channels.
+let blocklist = null;
+const loadBlocklist = () => (blocklist ??= fetchJson(new URL("../api/blocklist.php", APP_CHANNELS_URL))
+  .then((r) => new Set(r.keys || []))
+  .catch(() => new Set()));
+
+/** Mirrors Moderation::key() on the server. */
+export function mediaKey(item) {
+  if (item?.source?.provider === "youtube" && item.source.video_id) return `youtube:${item.source.video_id}`;
+  const url = item?.source?.url ?? item?.media_url;
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    return `url:${u.protocol}//${u.host}${u.pathname}${u.search}`;
+  } catch {
+    return `url:${url}`;
+  }
+}
+
+export function applyBlocklist(schedule, keys) {
+  if (!keys.size) return schedule;
+  return {
+    ...schedule,
+    blocks: (schedule.blocks || []).map((b) => ({
+      ...b,
+      items: (b.items || []).map((i) => (keys.has(mediaKey(i)) ? { type: "gap", start: i.start, duration: i.duration } : i)),
+    })),
+  };
 }
 
 /** Load one channel. Pass `meta` when it's already in hand (channels.php
@@ -308,7 +366,9 @@ export async function loadChannel(id, meta = null) {
   const shared = /^t-([0-9a-f]{32})$/.exec(id);
   const base = new URL(shared ? `../view.php/${shared[1]}/channels/c/` : `${id}/`, CHANNELS_URL);
   meta ??= await fetchJson(new URL("meta.json", base));
-  const schedule = await fetchJson(new URL(meta.schedule || "schedule.json", base));
+  let schedule = await fetchJson(new URL(meta.schedule || "schedule.json", base));
+  // view.php already filters broadcaster channels.
+  if (!shared) schedule = applyBlocklist(schedule, await loadBlocklist());
   const anchor = meta.anchor ? Date.parse(meta.anchor) / 1000 : 0;
   // Opt-in per channel: meta.json's "fixAllCapsTitles" runs titles through
   // fixShoutingTitle(), for imports whose source titles are inconsistently

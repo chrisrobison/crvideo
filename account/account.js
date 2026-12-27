@@ -70,15 +70,19 @@ function signedOut() {
 }
 
 async function dashboard(user) {
-  const { orgs, channels } = await request("../api/studio.php?action=overview");
+  const { orgs, channels, announcements } = await request("../api/studio.php?action=overview");
   const nodes = [el("p", {}, `Signed in as ${user.email} `, button("Sign out", async () => { await auth("logout"); await start(); }, true))];
+  for (const a of announcements) nodes.push(el("section", {}, el("strong", {}, "From CURTV: "), a.message));
   if (user.platform_role === "admin") {
     nodes.push(el("p", {}, el("a", { href: "../scheduler/" }, "Open operator admin")));
+  }
+  if (user.platform_role !== "none") {
+    nodes.push(el("p", {}, el("a", { href: "../admin/" }, "Open review console")));
   }
   for (const org of orgs) {
     const box = el("section", {}, el("h2", {}, org.name), el("p", { className: "muted" }, `${org.limits.label} plan · your role: ${org.role}`));
     box.append(el("p", {}, el("a", { href: `../scheduler/?org=${org.id}` }, "Open Studio (programming, schedule, Bump Studio, Explorer)")));
-    if (org.role === "owner") box.append(billingPanel(org));
+    if (org.role === "owner") box.append(billingPanel(org), reportsPanel(org));
     if (org.role !== "programmer") box.append(storagePanel(org));
     for (const c of channels.filter((x) => x.org_id === org.id)) box.append(channelCard(c));
     if (org.role === "owner") {
@@ -125,6 +129,21 @@ function billingPanel(org, kind = "plan") {
     if (message) say(message);
   };
   return el("details", { ontoggle() { if (this.open) run(load); } }, el("summary", {}, kind === "storage" ? "Storage plan" : "Plan and billing"), body);
+}
+
+function reportsPanel(org) {
+  const body = el("div");
+  const load = async () => {
+    const { reports } = await request(`../api/studio.php?action=reports&org_id=${org.id}`);
+    body.replaceChildren(...(reports.length ? reports.map((r) => el("div", {},
+      el("p", {}, `${r.type} report ${r.reference}: ${r.status.replaceAll("_", " ")} · ${r.channel_name || ""} · ${r.canonical_key || ""}`),
+      r.status === "actioned" ? el("details", {}, el("summary", {}, "Send a counter-notice"), form("Counter-notice", [
+        ["statement", "Why the removal is wrong", { type: "textarea" }],
+        ["good_faith", "I state in good faith that this is accurate", { type: "checkbox" }],
+      ], "Send", async (v) => { await studio("counter_notice", { org_id: org.id, reference: r.reference, ...v }); await load(); say("Sent."); })) : null,
+    )) : [el("p", { className: "muted" }, "No reports.")]));
+  };
+  return el("details", { ontoggle(e) { if (e.target === this && this.open) run(load); } }, el("summary", {}, "Copyright and abuse reports"), body);
 }
 
 const size = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
@@ -349,6 +368,7 @@ function channelCard(c) {
   };
   return el("div", {},
     el("h3", {}, c.name),
+    c.review_note ? el("p", {}, `Reviewer note: ${c.review_note}`) : null,
     el("p", { className: "muted" }, `${c.visibility} · review: ${c.review_state} · `, el("a", { href: watchUrl(c.watch_key) }, "Watch")),
     button("Manage", open, true),
     detail);

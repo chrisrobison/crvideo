@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<script type="importmap">{ "imports": { "@larcjs/core": "../vendor/larc/pan.js" } }</script>
+<title>My lineup and catalog · CURTV</title>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<cr-viewer-nav active="lineup"></cr-viewer-nav>
+<main>
+  <p id="status" role="status" aria-live="polite"></p>
+  <h1>My lineup</h1>
+  <p class="muted">The guide and channel up/down follow this list. It is saved in this browser and is only changed by you.</p>
+  <div id="mine"></div>
+  <h1>Catalog</h1>
+  <label>Search by name, description, programmer or tag <input id="q" type="search"></label>
+  <label>Category <select id="category"><option value="">All</option></select></label>
+  <div id="bundles"></div>
+  <div id="catalog"></div>
+  <p class="muted"><a href="../legal/report.html">Report a copyright or abuse problem</a> · <a href="../legal/content.html">Content standards</a> · <a href="../legal/privacy.html">Privacy</a> · <a href="../account/">Broadcaster sign in</a></p>
+</main>
+<script type="module" src="lineup-page.js"></script>
+</body>
+</html>

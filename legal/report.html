@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Report a problem · CURTV</title>
+<link rel="stylesheet" href="../site.css">
+</head>
+<body>
+<main>
+  <h1>Report a problem</h1>
+  <p class="muted">Copyright owners and viewers can report a channel or video here. No account is needed. <a href="copyright.html">How reports are handled</a>.</p>
+  <p id="status" role="status" aria-live="polite"></p>
+  <form id="form">
+    <label>Type <select name="type"><option value="copyright">Copyright</option><option value="abuse">Abuse or prohibited content</option></select></label>
+    <label>Link to the channel <input name="link" required></label>
+    <label>Address of the video, if you know it <input name="media"></label>
+    <label>What is wrong <textarea name="description" rows="5" required></textarea></label>
+    <label>Your name <input name="name"></label>
+    <label>Your email <input name="email" type="email"></label>
+    <label><input name="good_faith" type="checkbox">For copyright reports: I believe in good faith that this use is not authorized, the information is accurate, and I am the owner or act for them.</label>
+    <button type="submit">Send report</button>
+  </form>
+</main>
+<script type="module">
+import { api, statusLine } from "../js/dom.js";
+const { say, run } = statusLine();
+const form = document.getElementById("form");
+form.link.value = new URLSearchParams(location.search).get("link") || "";
+form.onsubmit = (e) => {
+  e.preventDefault();
+  run(async () => {
+    const data = Object.fromEntries(new FormData(form));
+    data.good_faith = form.good_faith.checked;
+    const r = await fetch("../api/report.php", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.error);
+    form.reset();
+    say(`Received. Your reference is ${body.reference}.`);
+  });
+};
+</script>
+</body>
+</html>

@@ -27,5 +27,6 @@ test("a t-<key> channel is read through view.php, keeping catalog refs resolvabl
 
 test("ordinary channel ids still load from their folder", async () => {
   const { requested } = await load("comedy-club");
-  assert.ok(requested.every((p) => p.includes("/comedy-club/")), requested.join());
+  // Apart from the takedown blocklist, everything comes from the channel folder.
+  assert.ok(requested.every((p) => p.includes("/comedy-club/") || p.endsWith("/api/blocklist.php")), requested.join());
 });

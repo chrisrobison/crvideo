@@ -1,6 +1,6 @@
 #!/usr/bin/env php
 <?php
-// Operator commands (until the Phase 4 administration UI).
+// Operator commands. Day-to-day review happens in admin/.
 //
 //   php server/tools/admin.php create-admin <email>      (password from CRVIDEO_ADMIN_PASSWORD or stdin)
 //   php server/tools/admin.php list
@@ -8,6 +8,7 @@
 //   php server/tools/admin.php clear-plan <org id>      (back to what billing says)
 //   php server/tools/admin.php review <channel id> <submitted|under_review|changes_requested|approved|suspended|rejected>
 //   php server/tools/admin.php disable-user <email>
+//   php server/tools/admin.php set-role <email> <none|reviewer|admin>
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') {
@@ -74,6 +75,13 @@ switch ($command) {
         echo "Review state set to $b.\n";
         break;
 
+    case 'set-role':
+        in_array($b, ['none', 'reviewer', 'admin'], true) || $fail('Role must be none, reviewer or admin.');
+        $target = Db::one('SELECT id FROM users WHERE email = ?', [strtolower((string) $a)]) ?? $fail('No such account.');
+        Db::run('UPDATE users SET platform_role = ? WHERE id = ?', [$b, $target['id']]);
+        Audit::log('operator.set_role', null, null, "user:{$target['id']}:$b");
+        echo "Role set to $b.\n";
+        break;
     case 'disable-user':
         Db::run('UPDATE users SET disabled_at = NOW(), session_version = session_version + 1 WHERE email = ?', [strtolower((string) $a)])->rowCount() === 1
             || $fail('No such user.');
