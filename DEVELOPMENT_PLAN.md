@@ -120,8 +120,9 @@ Outstanding:
 - No derivative transcoding; uploads cannot resume after the page is closed.
 - Bump Studio cannot use managed uploads; no saved schedule templates (copy
   between channels only); no account deletion.
-- No separate revocable brand kit library, holiday themes or tonight's-preview
-  generator beyond what Bump Studio already does.
+- No reusable brand kits (logos, colours, fonts, music, voices), holiday themes or
+  tonight's-preview generator beyond what Bump Studio already does.
+- Commercial break scheduling and white-label playback are not built as features.
 - No custom domains, API access or distribution integrations (listed plan
   features in the brief, not built).
 - Counter-notice waiting periods are manual. Screening needs an operator-supplied tool.

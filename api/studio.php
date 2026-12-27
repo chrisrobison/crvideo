@@ -47,4 +47,5 @@ Http::api(
             default => throw new ApiError('Unknown action.', 404),
         };
     },
+    2_000_000, // XMLTV files arrive as text inside the JSON
 );

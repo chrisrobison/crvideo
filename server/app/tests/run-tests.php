@@ -1083,6 +1083,8 @@ $tests['XMLTV guide import is scoped, bounded and refuses entities'] = static fu
     visibility($b, 'unlisted');
     check(expect(200, view(client(), $b['share'], 'channels/c/meta.json'), 'meta')['guide'] === 'guide.json', 'meta points at the guide');
     check(expect(200, view(client(), $b['share'], 'channels/c/guide.json'), 'guide')['programmes'][0]['title'] === 'Evening News', 'served');
+    $large = str_replace('<desc>Today.</desc>', '<desc>' . str_repeat('x', 500000) . '</desc>', $xml);
+    expect(200, studio($b, 'import_guide', ['xmltv' => $large]), 'a large guide file');
     expect(400, studio($b, 'import_guide', ['xmltv' => '<!DOCTYPE tv [<!ENTITY x SYSTEM "file:///etc/passwd">]><tv/>']), 'entities');
     expect(400, studio($b, 'import_guide', ['xmltv' => '<html/>']), 'not xmltv');
     expect(404, studio(on_air(), 'import_guide', ['channel_id' => $b['channel'], 'xmltv' => $xml]), 'other tenant');

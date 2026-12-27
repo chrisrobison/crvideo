@@ -64,10 +64,10 @@ final class Http
         }
     }
 
-    public static function body(): array
+    public static function body(int $max = 262144): array
     {
-        $raw = file_get_contents('php://input', false, null, 0, 262145);
-        if (strlen((string) $raw) > 262144) {
+        $raw = file_get_contents('php://input', false, null, 0, $max + 1);
+        if (strlen((string) $raw) > $max) {
             throw new ApiError('Request too large.', 413);
         }
         $data = json_decode((string) $raw, true);
@@ -80,7 +80,7 @@ final class Http
     }
 
     /** Shared dispatcher for api/*.php: session, CSRF on writes, safe errors. */
-    public static function api(callable $get, callable $post): never
+    public static function api(callable $get, callable $post, int $maxBody = 262144): never
     {
         try {
             self::startSession();
@@ -90,7 +90,7 @@ final class Http
             }
             if ($method === 'POST') {
                 self::requireCsrf();
-                $body = self::body();
+                $body = self::body($maxBody);
                 self::json(200, ['ok' => true] + $post((string) ($body['action'] ?? ''), $body));
             }
             throw new ApiError('GET or POST only.', 405);
