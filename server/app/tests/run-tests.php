@@ -446,8 +446,12 @@ $tests['paying and choosing public does not list a channel; approval does'] = st
     expect(404, view(client(), $b['channel']), 'lapsed entitlement still public');
     check(is_file(Orgs::workspace($b['org']) . '/channels/ch-' . substr($b['channel'], 0, 12) . '/schedule.json'), 'content must be kept');
     Db::run("UPDATE organizations SET plan = 'independent' WHERE public_id = ?", [$b['org']]);
-    expect(200, add_video($b), 'new media');
-    check(Channels::catalog() === [], 'new media must go back to review');
+    approve_items($b);
+    expect(200, add_video($b, ['title' => 'Unreviewed', 'url' => 'https://media.example.test/new.mp4']), 'new media');
+    expect(200, studio($b, 'publish'), 'publish');
+    $items = expect(200, view(client(), $b['channel']), 'public')['blocks'][0]['items'];
+    check(array_column($items, 'type') === ['video', 'gap'], 'unreviewed media must not air publicly: ' . json_encode($items));
+    check(Channels::catalog() !== [], 'the channel stays listed');
 };
 
 $tests['suspended channels play for nobody'] = static function (): void {
@@ -925,6 +929,129 @@ if (getenv('CRVIDEO_R2_ENDPOINT')) {
         check(S3::fromConfig()->head("orgs/{$a['org']}/orphan/source.mp4") === null, 'gone');
     };
 }
+
+function reviewer(string $role = 'reviewer'): array
+{
+    $b = broadcaster();
+    Db::run('UPDATE users u JOIN memberships m ON m.user_id = u.id JOIN organizations o ON o.id = m.org_id SET u.platform_role = ? WHERE o.public_id = ?', [$role, $b['org']]);
+    return $b;
+}
+
+function approve_items(array $b): void
+{
+    Db::run("UPDATE content_items i JOIN organizations o ON o.id = i.org_id SET i.state = 'approved' WHERE o.public_id = ?", [$b['org']]);
+}
+
+$tests['review: only approved media airs publicly; reviewers decide, broadcasters cannot'] = static function (): void {
+    $b = on_air('independent');
+    expect(200, add_video($b, ['title' => 'Filler', 'url' => 'https://media.example.test/filler.mp4', 'duration' => 30, 'kind' => 'filler']), 'filler');
+    expect(200, studio($b, 'publish'), 'publish');
+    visibility($b, 'public');
+    $r = reviewer();
+    expect(403, $b['c']->post('/api/admin.php', ['action' => 'review_channel', 'id' => $b['channel'], 'state' => 'approved']), 'broadcaster cannot approve');
+    expect(403, $b['c']->get('/api/admin.php?action=queue'), 'broadcaster cannot see the queue');
+    expect(403, $r['c']->post('/api/admin.php', ['action' => 'set_plan', 'org_id' => $b['org'], 'plan' => 'network', 'note' => 'x']), 'reviewer is not an admin');
+    expect(403, $r['c']->get('/api/admin.php?action=audit'), 'audit is admin only');
+    $queue = expect(200, $r['c']->get('/api/admin.php?action=queue'), 'queue');
+    $items = array_column($queue['items'], 'id', 'title');
+    check(isset($items['Film'], $items['Filler']), 'media queued');
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'review_channel', 'id' => $b['channel'], 'state' => 'approved']), 'approve channel');
+    $schedule = static fn (): array => expect(200, view(client(), $b['channel']), 'schedule')['blocks'][0]['items'];
+    check(array_column($schedule(), 'type') === ['gap', 'gap'], 'nothing approved yet');
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'review_item', 'id' => $items['Filler'], 'state' => 'approved']), 'approve filler');
+    check(array_column($schedule(), 'title') === ['Filler', 'Filler'], 'approved filler substitutes: ' . json_encode($schedule()));
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'review_item', 'id' => $items['Film'], 'state' => 'approved']), 'approve film');
+    expect(200, studio($b, 'update_videos', ['video_ids' => [expect(200, $b['c']->get("/api/studio.php?action=channel&id={$b['channel']}"), 'l')['videos'][0]['id']], 'title' => 'Renamed after review']), 'rename');
+    expect(200, studio($b, 'publish'), 'republish');
+    check($schedule()[0]['title'] === 'Film', 'public sees the reviewed title');
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'review_item', 'id' => $items['Film'], 'state' => 'restricted']), 'restrict');
+    check($schedule()[0]['title'] === 'Filler', 'restricted media is off public air');
+};
+
+$tests['takedown blocks media on every channel; counter-notice, restore and repeat infringers'] = static function (): void {
+    $a = on_air('independent');
+    $b = on_air();
+    visibility($a, 'unlisted');
+    visibility($b, 'unlisted');
+    $r = reviewer();
+    $report = expect(200, client()->request('POST', '/api/report.php', ['type' => 'copyright', 'name' => 'Rights Owner', 'email' => 'owner@example.test',
+        'link' => "https://x.test/channels/watch.html?ch={$a['share']}", 'media' => 'https://media.example.test/film.mp4', 'description' => 'Mine.', 'good_faith' => true]), 'report');
+    expect(400, client()->request('POST', '/api/report.php', ['type' => 'copyright', 'name' => 'x', 'email' => 'x@example.test', 'link' => 'l', 'description' => 'd']), 'needs statement');
+    $c = expect(200, $r['c']->get('/api/admin.php?action=queue'), 'queue')['complaints'];
+    $mine = array_values(array_filter($c, static fn ($x) => $x['public_id'] === $report['reference']))[0];
+    check($mine['channel_name'] === 'Night Owl', 'channel found from the link');
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'complaint', 'id' => $mine['id'], 'status' => 'actioned', 'note' => 'Removed.']), 'takedown');
+    foreach ([$a, $b] as $x) {
+        check(expect(200, view(client(), $x['share']), 's')['blocks'][0]['items'][0]['type'] === 'gap', 'blocked everywhere');
+        check(expect(200, view(client(), $x['share'], 'series/ch-' . substr($x['channel'], 0, 12) . '/series.json'), 'series')['episodes'] === [], 'not in the series either');
+    }
+    expect(403, add_video($a, ['title' => 'Again', 'url' => 'https://MEDIA.example.test/film.mp4#t=1']), 'cannot re-add');
+    $reports = expect(200, $a['c']->get("/api/studio.php?action=reports&org_id={$a['org']}"), 'reports')['reports'];
+    check(count($reports) === 1 && !isset($reports[0]['claimant_email']), 'owner sees it without the reporter\'s details');
+    expect(404, studio($b, 'counter_notice', ['org_id' => $b['org'], 'reference' => $report['reference'], 'statement' => 's', 'good_faith' => true]), 'not their report');
+    expect(200, studio($a, 'counter_notice', ['org_id' => $a['org'], 'reference' => $report['reference'], 'statement' => 'I made it.', 'good_faith' => true]), 'counter');
+    expect(200, $r['c']->post('/api/admin.php', ['action' => 'complaint', 'id' => $mine['id'], 'status' => 'restored', 'note' => 'Restored.']), 'restore');
+    check(expect(200, view(client(), $a['share']), 's')['blocks'][0]['items'][0]['type'] === 'video', 'restored');
+
+    for ($i = 1; $i <= 3; $i++) {
+        Complaints::submit(['type' => 'copyright', 'name' => 'n', 'email' => 'n@example.test', 'link' => $a['channel'], 'media' => "https://media.example.test/$i.mp4", 'description' => 'd', 'good_faith' => true]);
+        Db::run('DELETE FROM rate_limits');
+        $id = (int) Db::one('SELECT MAX(id) AS id FROM complaints')['id'];
+        expect(200, $r['c']->post('/api/admin.php', ['action' => 'complaint', 'id' => $id, 'status' => 'actioned', 'note' => 'n']), "strike $i");
+    }
+    check(Db::one('SELECT review_state FROM channels WHERE public_id = ?', [$a['channel']])['review_state'] === 'suspended', 'repeat infringer suspended');
+    expect(404, view(client(), $a['share']), 'suspended channel is off air');
+};
+
+$tests['outbound checks refuse private and local addresses'] = static function (): void {
+    foreach (['127.0.0.1', '10.1.2.3', '192.168.0.1', '169.254.169.254', '100.64.0.1', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '0.0.0.0'] as $ip) {
+        check(!SafeFetch::isPublicIp($ip), $ip);
+    }
+    check(SafeFetch::isPublicIp('93.184.216.34') && SafeFetch::isPublicIp('2606:4700::1111'), 'public addresses allowed');
+    foreach (['file:///etc/passwd', 'http://127.0.0.1/', 'http://localhost/', 'http://[::1]/', 'http://example.com:22/', 'http://user:pw@example.com/', 'gopher://x/', 'http://2130706433/'] as $url) {
+        try {
+            SafeFetch::check($url);
+            check(false, "allowed $url");
+        } catch (ApiError) {
+        }
+    }
+};
+
+$tests['a changed source goes back to review'] = static function (): void {
+    $b = on_air('independent');
+    approve_items($b);
+    $signature = 'aaa';
+    $check = static function () use (&$signature): int {
+        Db::run('UPDATE content_items SET checked_at = 0');
+        return Moderation::revalidate(100, static function () use (&$signature): string {
+            return hash('sha256', $signature);
+        });
+    };
+    check($check() === 0 && $check() === 0, 'unchanged');
+    $signature = 'bbb';
+    check($check() >= 1, 'change noticed');
+    check(Db::one('SELECT i.state FROM content_items i JOIN organizations o ON o.id = i.org_id WHERE o.public_id = ?', [$b['org']])['state'] === 'pending', 'pending again');
+};
+
+$tests['catalog search, curated lineups and viewer lineup sync'] = static function (): void {
+    $b = on_air('independent');
+    expect(200, studio($b, 'update_channel', ['name' => 'Silent Cinema Hour', 'description' => 'Restored silent films', 'category' => 'Film', 'tags' => 'silent, classics']), 'details');
+    visibility($b, 'public');
+    $admin = reviewer('admin');
+    expect(200, $admin['c']->post('/api/admin.php', ['action' => 'review_channel', 'id' => $b['channel'], 'state' => 'approved']), 'approve');
+    expect(200, $admin['c']->post('/api/admin.php', ['action' => 'feature', 'id' => $b['channel'], 'featured' => true]), 'feature');
+    expect(200, $admin['c']->post('/api/admin.php', ['action' => 'lineup', 'kind' => 'default', 'region' => 'US', 'name' => 'US default', 'channels' => ['t-' . $b['channel'], 'science']]), 'default');
+    $find = static fn (string $q): array => array_column(expect(200, client()->get('/api/catalog.php?' . $q), 'catalog')['channels'], 'name');
+    check($find('q=silent+restored') === ['Silent Cinema Hour'] && $find('q=classics') !== [] && $find('q=westerns') === [] && $find('category=film') !== [], 'search');
+    check(in_array($b['channel'], expect(200, client()->get('/api/catalog.php'), 'c')['featured'], true), 'featured');
+    check(expect(200, client()->get('/api/catalog.php?action=default&region=US'), 'd')['lineup']['channels'][1] === 'science', 'regional default');
+    check(expect(200, client()->get('/api/catalog.php?action=default&region=FR'), 'd')['lineup'] === null, 'no lineup for the region');
+    $viewer = broadcaster();
+    expect(200, $viewer['c']->post('/api/lineup.php', ['action' => 'save', 'channels' => ['science', 't-' . $b['channel']], 'favorites' => ['science']]), 'save');
+    check(expect(200, $viewer['c']->get('/api/lineup.php?action=get'), 'mine')['lineup']['favorites'] === ['science'], 'synced');
+    expect(400, $viewer['c']->post('/api/lineup.php', ['action' => 'save', 'channels' => ['../x']]), 'bad id');
+    expect(401, client()->get('/api/lineup.php?action=get'), 'account only');
+};
 
 $filter = $argv[1] ?? '';
 $passed = $failed = 0;

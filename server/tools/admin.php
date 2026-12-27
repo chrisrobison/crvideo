@@ -68,10 +68,9 @@ switch ($command) {
         break;
 
     case 'review':
-        in_array($b, ['submitted', 'under_review', 'changes_requested', 'approved', 'suspended', 'rejected'], true) || $fail('Unknown review state.');
-        $channel = Db::one('SELECT id, org_id, public_id FROM channels WHERE public_id = ?', [(string) $a]) ?? $fail('No such channel.');
-        Db::run('UPDATE channels SET review_state = ? WHERE id = ?', [$b, $channel['id']]);
-        Audit::log('operator.review', null, (int) $channel['org_id'], "{$channel['public_id']}:$b");
+        in_array($b, Moderation::CHANNEL_STATES, true) || $fail('Unknown review state.');
+        Db::one('SELECT id FROM channels WHERE public_id = ?', [(string) $a]) ?? $fail('No such channel.');
+        Moderation::reviewChannel(null, (string) $a, (string) $b, 'Set by operator.');
         echo "Review state set to $b.\n";
         break;
 

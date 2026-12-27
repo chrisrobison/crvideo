@@ -12,6 +12,8 @@ $jobs = [
     'billing reconciliation' => static fn (): int => Billing::reconcile(),
     'upload inspection' => static fn (): int => Storage::inspect(),
     'expired uploads' => static fn (): int => Storage::expire(),
+    'source revalidation' => static fn (): int => Moderation::revalidate(),
+    'report retention' => static fn (): int => Complaints::purge(),
 ];
 $failed = false;
 foreach ($jobs as $name => $job) {

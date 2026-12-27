@@ -141,11 +141,11 @@ final class S3
         return ['status' => $status, 'headers' => $response, 'body' => (string) $out];
     }
 
-    /** @return array{size:int,type:string}|null */
+    /** @return array{size:int,type:string,etag:string}|null */
     public function head(string $key): ?array
     {
         $r = $this->send('HEAD', $key);
-        return $r['status'] === 200 ? ['size' => (int) ($r['headers']['content-length'] ?? -1), 'type' => $r['headers']['content-type'] ?? ''] : null;
+        return $r['status'] === 200 ? ['size' => (int) ($r['headers']['content-length'] ?? -1), 'type' => $r['headers']['content-type'] ?? '', 'etag' => trim($r['headers']['etag'] ?? '', '"')] : null;
     }
 
     public function delete(string $key): void

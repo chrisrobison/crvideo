@@ -75,6 +75,12 @@ final class Viewer
         return null;
     }
 
+    /** Public channels show reviewed media only, to everyone who watches them. */
+    private static function publicAudience(array $channel): bool
+    {
+        return $channel['visibility'] === 'public';
+    }
+
     /** The channel's uploaded logo, the only binary served. */
     public static function logo(string $orgPublicId, string $slug, string $file): ?string
     {
@@ -100,7 +106,18 @@ final class Viewer
 
         if ($path === 'channels/c/schedule.json') {
             $schedule = $read("$dir/schedule.json");
-            return $schedule === null ? null : array_diff_key($schedule, ['_publish' => 1, '_studio' => 1]);
+            if ($schedule === null) {
+                return null;
+            }
+            $fillers = [];
+            foreach (glob("$ws/series/{$channel['slug']}/series.json") ?: [] as $file) {
+                foreach ($read($file)['episodes'] ?? [] as $e) {
+                    if (($e['kind'] ?? null) === 'filler' && ($e['status'] ?? null) === 'approved') {
+                        $fillers[] = $e;
+                    }
+                }
+            }
+            return Moderation::filterSchedule(array_diff_key($schedule, ['_publish' => 1, '_studio' => 1]), $channel, self::publicAudience($channel), $fillers);
         }
         if (in_array($path, ['channels/c/theme.json', 'channels/c/bump-schedule.json', 'channels/c/announcements.json'], true)) {
             return $read("$dir/" . basename($path));
@@ -138,6 +155,7 @@ final class Viewer
             // Rights notes and provenance (which names a person) stay private.
             $episodes[] = array_diff_key($e, ['rights' => 1, 'provenance' => 1]);
         }
+        $episodes = Moderation::filterEpisodes($episodes, $channel, self::publicAudience($channel));
         return array_intersect_key($series, array_flip(['schema_version', 'id', 'title', 'description'])) + ['episodes' => $episodes];
     }
 }

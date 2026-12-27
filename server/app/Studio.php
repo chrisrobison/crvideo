@@ -203,7 +203,14 @@ final class Studio
 
     private static function append(array $user, array $channel, array $new): void
     {
-        self::delist($channel);
+        foreach ($new as $episode) {
+            if (Moderation::isBlocked((string) Moderation::key($episode['source']))) {
+                throw new ApiError('That media was removed from CURTV and cannot be added.', 403);
+            }
+        }
+        foreach ($new as $episode) {
+            Moderation::registerOne((int) $channel['org_id'], $episode);
+        }
         Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $new): void {
             $path = self::seriesPath($ws, $channel);
             $series = self::readJson($path) ?? ['schema_version' => 1, 'id' => $channel['slug'], 'title' => $channel['name'], 'episodes' => []];
@@ -258,9 +265,6 @@ final class Studio
                 throw new ApiError('status must be approved or disabled.');
             }
             $changes['status'] = $body['status'];
-        }
-        if (isset($changes['title']) || isset($changes['description']) || ($changes['status'] ?? null) === 'approved') {
-            self::delist($channel);
         }
         $changed = Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $ids, $delete, $changes): int {
             $path = self::seriesPath($ws, $channel);

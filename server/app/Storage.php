@@ -135,9 +135,11 @@ final class Storage
             Db::run('DELETE FROM media_assets WHERE id = ?', [$asset['id']]);
             throw new ApiError('The file did not match the announced size and was discarded.', 409);
         }
-        Db::run("UPDATE media_assets SET status = 'uploaded', bytes = ?, upload_id = NULL, expires_at = NULL WHERE id = ? AND status = 'reserved'", [$head['size'], $asset['id']]);
-        Audit::log('storage.upload', (int) $user['id'], (int) $org['id'], $asset['public_id']);
-        return ['status' => 'uploaded'];
+        $blocked = $head['etag'] !== '' && Moderation::isBlocked("file:{$head['etag']}:{$head['size']}");
+        Db::run("UPDATE media_assets SET status = ?, bytes = ?, etag = ?, upload_id = NULL, expires_at = NULL WHERE id = ? AND status = 'reserved'",
+            [$blocked ? 'quarantined' : 'uploaded', $head['size'], substr($head['etag'], 0, 80), $asset['id']]);
+        Audit::log($blocked ? 'storage.upload_blocked' : 'storage.upload', (int) $user['id'], (int) $org['id'], $asset['public_id']);
+        return ['status' => $blocked ? 'quarantined' : 'uploaded'];
     }
 
     private static function references(string $orgPublicId): string
@@ -213,6 +215,9 @@ final class Storage
         foreach ($rows as $asset) {
             $url = S3::fromConfig()->presign('GET', self::key($asset['org_public_id'], $asset), 900);
             [$status, $problem, $info] = self::probe($url, $asset['extension']);
+            if ($status === 'ready' && ($flag = self::screen($url)) !== null) {
+                [$status, $problem] = ['quarantined', "Held for human review: $flag"];
+            }
             Db::run('UPDATE media_assets SET status = ?, problem = ?, duration = ?, width = ?, height = ?, codecs = ? WHERE id = ?',
                 [$status, $problem, $info['duration'] ?? null, $info['width'] ?? null, $info['height'] ?? null, $info['codecs'] ?? null, $asset['id']]);
             if ($status === 'ready' && ($info['width'] ?? 0) > 0 && in_array($asset['extension'], ['mp4', 'm4v', 'webm'], true)) {
@@ -258,6 +263,23 @@ final class Storage
             return ['rejected', 'Browsers cannot play ' . implode(', ', $bad) . '. Re-encode (H.264/AAC MP4 or VP9/Opus WebM) and upload again.', $info];
         }
         return ['ready', null, $info];
+    }
+
+    /** Optional operator-supplied screening program: receives a short-lived URL,
+     *  prints {"flag": "reason"} to hold a file. Advisory only; it cannot be
+     *  relied on to find anything, and no detection data ships with CURTV. */
+    private static function screen(string $url): ?string
+    {
+        $command = (string) Config::get('CRVIDEO_SCREENING_COMMAND');
+        if ($command === '') {
+            return null;
+        }
+        $run = admin_run_subprocess([$command, $url]);
+        $out = json_decode($run['stdout'], true);
+        if ($run['exitCode'] !== 0 || !is_array($out)) {
+            return 'screening did not complete';
+        }
+        return is_string($out['flag'] ?? null) && $out['flag'] !== '' ? mb_substr($out['flag'], 0, 150) : null;
     }
 
     private static function thumbnail(array $asset, string $url): void

@@ -106,6 +106,9 @@ final class Channels
             "UPDATE channels SET visibility = ?, review_state = IF(? = 'public' AND review_state IN ('draft','changes_requested'), 'submitted', review_state) WHERE id = ?",
             [$visibility, $visibility, $channel['id']],
         );
+        if ($visibility === 'public') {
+            Moderation::register($channel); // queue its media for review
+        }
         Audit::log('channel.visibility', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$visibility");
     }
 
@@ -131,16 +134,8 @@ final class Channels
         Audit::log($allow ? 'channel.viewer_add' : 'channel.viewer_remove', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$email");
     }
 
-    /** Approved, public and currently entitled: the only rows the catalog may show. */
     public static function catalog(): array
     {
-        $rows = Db::all(
-            "SELECT c.public_id, c.name, o.name AS programmer, o.plan FROM channels c JOIN organizations o ON o.id = c.org_id
-             WHERE c.visibility = 'public' AND c.review_state = 'approved' ORDER BY c.name, c.id",
-        );
-        return array_values(array_map(
-            static fn (array $c) => ['watch_key' => 't-' . $c['public_id'], 'name' => $c['name'], 'programmer' => $c['programmer']],
-            array_filter($rows, static fn (array $c) => Orgs::plan($c['plan'])['public_eligible']),
-        ));
+        return Catalog::channels();
     }
 }
