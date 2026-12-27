@@ -6,19 +6,13 @@ declare(strict_types=1);
 // Shared bootstrap every admin-UI PHP endpoint (series-admin.php,
 // channel-admin.php, and any future one) requires first. Three jobs:
 //
-//  1. ACCESS CONTROL HOOK -- admin_require_auth(), currently a no-op.
-//     Per an explicit, documented product decision, this admin UI has
-//     NO ACCESS CONTROL as of this phase: anyone who can reach this PHP
-//     on the server can view/edit series metadata, edit channel
-//     programming, and trigger real YouTube API imports and schedule
-//     publishes. See docs/admin-ui.md ("No access control") for the
-//     full operational warning. Every endpoint calls admin_require_auth()
-//     first, before touching the filesystem or a request body, so a real
-//     check (session, API key, IP allowlist -- whatever's decided later)
-//     has exactly one place to go in and every endpoint picks it up with
-//     no other changes.
+//  1. ACCESS CONTROL -- admin_require_auth(): a signed-in platform
+//     administrator, plus a CSRF token on writes. These endpoints edit the
+//     operator's own channels/ and series/; tenants use api/studio.php
+//     instead (see docs/accounts.md). Without a configured database every
+//     request is refused.
 //
-//  2. PATH/ID SAFETY -- separate from (1): even with no login required,
+//  2. PATH/ID SAFETY -- separate from (1): whoever is signed in,
 //     nothing here ever lets a request body steer a filesystem path or a
 //     subprocess argument unchecked. Every id that becomes part of a
 //     path (a series id, a channel id) is validated against a strict
@@ -42,10 +36,38 @@ const ADMIN_SERIES_DIR = ADMIN_ROOT . '/series';
 const ADMIN_CHANNELS_DIR = ADMIN_ROOT . '/channels';
 const ADMIN_ID_PATTERN = '/^[a-z0-9][a-z0-9-]*$/'; // same convention as CHANNEL_ID (broadcast.js) and series ids everywhere else
 
-/** The access-control hook. Currently a no-op -- see this file's header. */
+/** True only when $file is the script the web server was asked to run, so
+ *  other code can require an endpoint for its functions without triggering it. */
+function admin_is_entry_script(string $file): bool
+{
+    return PHP_SAPI !== 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? '')) === realpath($file);
+}
+
+/** Platform administrators only. Fails closed: any problem refuses the request. */
 function admin_require_auth(): void
 {
-    // Intentionally empty.
+    try {
+        foreach (['Config', 'Db', 'Http', 'Support', 'Auth'] as $class) {
+            require_once __DIR__ . "/../app/$class.php";
+        }
+        Http::startSession();
+        $user = Auth::user();
+        if ($user === null) {
+            throw new ApiError('Sign in first.', 401);
+        }
+        if ($user['platform_role'] !== 'admin') {
+            throw new ApiError('Platform administrators only.', 403);
+        }
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
+            Http::requireCsrf();
+        }
+        session_write_close(); // publishes and imports run long; do not hold the session lock
+    } catch (ApiError $e) {
+        admin_json_response($e->status, ['ok' => false, 'error' => $e->getMessage()]);
+    } catch (Throwable $e) {
+        error_log('curtv admin auth: ' . $e->getMessage());
+        admin_json_response(503, ['ok' => false, 'error' => 'Accounts are not configured; see docs/accounts.md.']);
+    }
 }
 
 function admin_json_response(int $status, array $body): never

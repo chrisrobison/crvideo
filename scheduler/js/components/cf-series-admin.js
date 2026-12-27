@@ -13,8 +13,7 @@
 // they are lazily loaded per series from the read-only explorer-admin.php
 // projection when a series is opened.
 //
-// No access control: see docs/admin-ui.md. Anyone who can load this page
-// can approve/reject episodes and trigger real API calls from here.
+// The endpoints behind this require a platform administrator (docs/accounts.md).
 
 import { baseComponentCSS, escapeHtml, toast } from "../utils.js";
 import { seriesAdminApi, explorerAdminApi } from "../admin-api.js";

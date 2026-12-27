@@ -32,46 +32,17 @@ gear menu in the header, or directly at `scheduler/?view=legacy-schedule`.
 Switching views (`scheduler/js/view.js`) only toggles which section of the
 page is visible; nothing is unmounted.
 
-## No access control (read this before deploying)
+## Access control
 
-**This admin UI has no login, no API key, no IP restriction -- nothing.**
-Anyone who can reach `server/series-admin.php`,
-`server/channel-admin.php`, `server/announcer-admin.php` or `server/explorer-admin.php` on the server can, right now, without
-authenticating:
+Every `server/*-admin.php` endpoint calls `admin_require_auth()`
+(`server/lib/AdminSupport.php`) before touching anything: it requires a
+signed-in **platform administrator** and, for writes, the session's CSRF token.
+With no database configured it refuses everything. Sign in at `account/`; see
+[`accounts.md`](accounts.md). Broadcaster accounts never reach these endpoints.
 
-- change any episode's editorial status/rights in any series,
-- edit any channel's catalog/programming,
-- trigger a real `youtube-import.php` call against the YouTube Data API
-  (consuming quota, and -- for a brand-new import -- creating a new
-  `series/<id>/series.json` file),
-- trigger a real `channels/publish.php` run that overwrites a channel's
-  `schedule.json`,
-- read every series' episode list, editorial status and rights notes through `server/explorer-admin.php`
-  (read-only; CURTV Explorer's endpoint -- it calls the same `admin_require_auth()` hook, so a
-  future access check covers it with no other change),
-- edit any channel's AI continuity announcer config (including which
-  voice/writer/TTS provider it uses), and trigger a real `claude` CLI +
-  Kokoro TTS generation run from it (see `channels/announcer/README.md`).
-
-This is a **deliberate, explicit product decision** for this phase, not
-an oversight -- recorded here so it's never mistaken for one. It was
-chosen together with a separate, non-negotiable requirement that *was*
-enforced regardless: every endpoint still validates every id against a
-real, existing, whitelisted filesystem entry before it touches a path or
-builds a subprocess command (see "Safety model" below) -- "no login
-required" and "no injection/path-traversal possible" are independent
-axes, and only the first was waived.
-
-**Before any public deployment**, add a real access-control check.
-Every endpoint calls `admin_require_auth()` (in
-`server/lib/AdminSupport.php`) first, before touching anything else --
-that function is currently empty on purpose, specifically so a real
-check (a session cookie, a shared-secret header like
-`server/publish-playlist.php`'s `X-Publish-Token`, an IP allowlist,
-whatever's decided later) has exactly **one** place to go in, and every
-endpoint picks it up automatically with no other code changes. Until
-that's done, treat any server this is deployed on as "anyone who can
-reach it can administer the whole catalog."
+Independently of sign-in, every endpoint validates every id against a real,
+existing, whitelisted filesystem entry before it touches a path or builds a
+subprocess command (see "Safety model" below).
 
 ## Where it lives
 

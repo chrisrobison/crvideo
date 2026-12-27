@@ -10,8 +10,8 @@ Several independent PHP scripts live here:
   approval, channel catalog/programming editing, triggering
   youtube-import.php/channels/publish.php). **Read
   `docs/admin-ui.md` before deploying these anywhere reachable** --
-  they currently have no access control at all, by explicit decision,
-  documented there in full.
+  they require a signed-in platform administrator
+(`docs/accounts.md`).
 
 ## Local video cache downloader
 

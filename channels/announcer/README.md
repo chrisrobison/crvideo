@@ -220,9 +220,8 @@ a new sibling endpoint `server/announcer-admin.php`. Per channel, it lets an edi
   **Edit -> Approve** a script's wording so routine regeneration never silently overwrites
   it (`ScriptCache::approve()`).
 
-Same "no access control" posture as `channel-admin.php`/`series-admin.php` (see
-`docs/admin-ui.md`): anyone who can reach this page can edit any channel's announcer
-config and trigger a real `claude` CLI + Kokoro run from it.
+Like every admin endpoint it requires a platform administrator
+(`docs/accounts.md`).
 
 ### 6. Playback wiring (Pass 2)
 

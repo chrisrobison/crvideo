@@ -1,0 +1,533 @@
+<?php
+declare(strict_types=1);
+
+// Accounts and tenancy tests, run against a real MySQL database and a real
+// php -S server.
+//
+//   CRVIDEO_TEST_DB_DSN='mysql:host=127.0.0.1;dbname=curtv_test' \
+//   CRVIDEO_TEST_DB_USER=curtv CRVIDEO_TEST_DB_PASSWORD=... \
+//   php server/app/tests/run-tests.php [substring]
+//
+// The database is EMPTIED on every run, so its name must end in "_test".
+
+$dsn = getenv('CRVIDEO_TEST_DB_DSN') ?: '';
+if (!preg_match('/dbname=\w+_test\b/', $dsn)) {
+    fwrite(STDERR, "Set CRVIDEO_TEST_DB_DSN to a MySQL database whose name ends in _test.\n");
+    exit(2);
+}
+$tmp = sys_get_temp_dir() . '/curtv-test-' . bin2hex(random_bytes(6));
+mkdir($tmp, 0700, true);
+$port = random_int(20000, 40000);
+$env = [
+    'CRVIDEO_DB_DSN' => $dsn,
+    'CRVIDEO_DB_USER' => getenv('CRVIDEO_TEST_DB_USER') ?: '',
+    'CRVIDEO_DB_PASSWORD' => getenv('CRVIDEO_TEST_DB_PASSWORD') ?: '',
+    'CRVIDEO_DATA_DIR' => "$tmp/data",
+    'CRVIDEO_BASE_URL' => "http://127.0.0.1:$port",
+    'CRVIDEO_MAIL_DRIVER' => 'log',
+    'PHP_CLI_SERVER_WORKERS' => '8',
+    'PATH' => (string) getenv('PATH'),
+];
+foreach ($env as $k => $v) {
+    putenv("$k=$v");
+}
+
+require __DIR__ . '/../bootstrap.php';
+require __DIR__ . '/../../tools/import-legacy.php';
+
+$repo = (string) realpath(__DIR__ . '/../../..');
+
+Db::run('SET FOREIGN_KEY_CHECKS = 0');
+foreach (Db::all('SHOW TABLES') as $row) {
+    Db::run('DROP TABLE `' . array_values($row)[0] . '`');
+}
+Db::run('SET FOREIGN_KEY_CHECKS = 1');
+Db::migrate();
+
+$server = proc_open(
+    [PHP_BINARY, '-S', "127.0.0.1:$port", 'router.php'],
+    [1 => ['file', "$tmp/server.log", 'w'], 2 => ['file', "$tmp/server.log", 'a']],
+    $pipes,
+    $repo,
+    $env,
+);
+register_shutdown_function(static function () use (&$server, $tmp): void {
+    // Stop the whole worker group, not only the parent.
+    $pid = proc_get_status($server)['pid'] ?? null;
+    if ($pid) {
+        exec('pkill -P ' . (int) $pid);
+    }
+    proc_terminate($server);
+    channel_admin_rm_tree($tmp);
+});
+for ($i = 0; $i < 100 && !@fsockopen('127.0.0.1', $port); $i++) {
+    usleep(50000);
+}
+
+/** A browser with its own cookie jar and CSRF token. */
+final class Client
+{
+    private array $cookies = [];
+    private ?string $csrf = null;
+
+    public function __construct(private readonly string $base)
+    {
+    }
+
+    /** @return array{status:int, body:mixed, headers:list<string>} */
+    public function request(string $method, string $path, ?array $body = null, array $headers = []): array
+    {
+        if ($this->cookies !== []) {
+            $headers[] = 'Cookie: ' . implode('; ', array_map(static fn ($k, $v) => "$k=$v", array_keys($this->cookies), $this->cookies));
+        }
+        if ($body !== null) {
+            $headers[] = 'Content-Type: application/json';
+        }
+        $response = file_get_contents($this->base . $path, false, stream_context_create(['http' => [
+            'method' => $method, 'header' => $headers, 'ignore_errors' => true,
+            'content' => $body === null ? '' : json_encode($body),
+        ]]));
+        $status = (int) explode(' ', $http_response_header[0])[1];
+        foreach ($http_response_header as $header) {
+            if (preg_match('/^Set-Cookie:\s*([^=]+)=([^;]*)/i', $header, $m)) {
+                $this->cookies[$m[1]] = $m[2];
+            }
+        }
+        return ['status' => $status, 'body' => json_decode((string) $response, true), 'headers' => $http_response_header];
+    }
+
+    public function get(string $path): array
+    {
+        return $this->request('GET', $path);
+    }
+
+    public function csrf(): string
+    {
+        return $this->csrf ??= $this->get('/api/auth.php?action=session')['body']['csrf'];
+    }
+
+    public function post(string $path, array $body): array
+    {
+        $r = $this->request('POST', $path, $body, ['X-CSRF-Token: ' . $this->csrf()]);
+        if (isset($r['body']['csrf'])) {
+            $this->csrf = $r['body']['csrf'];
+        }
+        return $r;
+    }
+
+    public function cookie(): ?string
+    {
+        return $this->cookies['curtv_session'] ?? null;
+    }
+}
+
+function check(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function expect(int $status, array $response, string $what): array
+{
+    check($response['status'] === $status, "$what: expected HTTP $status, got {$response['status']} " . json_encode($response['body']));
+    return (array) $response['body'];
+}
+
+function mail_token(string $email, string $kind): string
+{
+    $token = null;
+    foreach (file(Config::dataDir() . '/mail/outbox.log') ?: [] as $line) {
+        $mail = json_decode($line, true);
+        if ($mail['to'] === $email && preg_match("/#$kind=([0-9a-f]{64})/", $mail['text'], $m)) {
+            $token = $m[1];
+        }
+    }
+    return $token ?? throw new RuntimeException("no $kind mail for $email");
+}
+
+function client(): Client
+{
+    return new Client((string) Config::get('CRVIDEO_BASE_URL'));
+}
+
+/** A verified, signed-in broadcaster with one organization. */
+function broadcaster(?string $plan = null): array
+{
+    static $n = 0;
+    $email = 'b' . ++$n . '@example.test';
+    Db::run('DELETE FROM rate_limits'); // every test client shares 127.0.0.1
+    $c = client();
+    expect(200, $c->post('/api/auth.php', ['action' => 'register', 'email' => $email, 'password' => 'correct horse battery', 'display_name' => "B$n"]), 'register');
+    expect(200, $c->post('/api/auth.php', ['action' => 'verify', 'token' => mail_token($email, 'verify'), 'password' => 'correct horse battery']), 'verify');
+    expect(200, $c->post('/api/auth.php', ['action' => 'login', 'email' => $email, 'password' => 'correct horse battery']), 'login');
+    $org = expect(200, $c->post('/api/studio.php', ['action' => 'create_org', 'name' => "Org $n"]), 'create org')['org']['id'];
+    if ($plan !== null) {
+        Db::run('UPDATE organizations SET plan = ? WHERE public_id = ?', [$plan, $org]);
+    }
+    return ['c' => $c, 'org' => $org, 'email' => $email];
+}
+
+/** Broadcaster plus a channel with one published video. */
+function on_air(?string $plan = null): array
+{
+    $b = broadcaster($plan);
+    $b['channel'] = expect(200, $b['c']->post('/api/studio.php', ['action' => 'create_channel', 'org_id' => $b['org'], 'name' => 'Night Owl']), 'create channel')['channel']['id'];
+    add_video($b);
+    expect(200, studio($b, 'publish'), 'publish');
+    $b['share'] = Db::one('SELECT share_token FROM channels WHERE public_id = ?', [$b['channel']])['share_token'];
+    return $b;
+}
+
+function studio(array $b, string $action, array $data = []): array
+{
+    return $b['c']->post('/api/studio.php', ['action' => $action, 'channel_id' => $b['channel']] + $data);
+}
+
+function add_video(array $b, array $overrides = []): array
+{
+    return studio($b, 'add_video', $overrides + [
+        'title' => 'Film', 'url' => 'https://media.example.test/film.mp4', 'duration' => 600,
+        'rights_status' => 'own_work', 'rights_attested' => true, 'rights_notes' => 'secret note',
+    ]);
+}
+
+function view(Client $c, string $key, string $file = 'channels/c/schedule.json'): array
+{
+    return $c->get("/view.php/$key/$file");
+}
+
+function visibility(array $b, string $v): void
+{
+    expect(200, studio($b, 'set_visibility', ['visibility' => $v]), "set $v");
+}
+
+$tests = [];
+
+$tests['operator endpoints refuse anonymous and tenant users'] = static function (): void {
+    $b = broadcaster('network');
+    foreach (['channel', 'series', 'announcer', 'bump', 'explorer'] as $name) {
+        expect(401, client()->get("/server/$name-admin.php?action=list"), "$name anonymous GET");
+        expect(403, $b['c']->get("/server/$name-admin.php?action=list"), "$name tenant GET");
+        expect(403, $b['c']->post("/server/$name-admin.php", ['action' => 'publish', 'channel_id' => 'comedy-club']), "$name tenant POST");
+    }
+};
+
+$tests['platform admin keeps operator access, with CSRF on writes'] = static function (): void {
+    Db::run(
+        "INSERT INTO users (email, password_hash, display_name, platform_role, email_verified_at) VALUES ('root@example.test', ?, 'Root', 'admin', NOW())",
+        [password_hash('admin password here', PASSWORD_DEFAULT)],
+    );
+    $c = client();
+    expect(200, $c->post('/api/auth.php', ['action' => 'login', 'email' => 'root@example.test', 'password' => 'admin password here']), 'admin login');
+    expect(200, $c->get('/server/channel-admin.php?action=list'), 'admin list');
+    expect(403, $c->request('POST', '/server/channel-admin.php', ['action' => 'nope']), 'POST without token');
+    expect(400, $c->post('/server/channel-admin.php', ['action' => 'nope']), 'POST with token reaches the handler');
+};
+
+$tests['unverified accounts cannot sign in; registration does not reveal accounts'] = static function (): void {
+    Db::run('DELETE FROM rate_limits');
+    $b = broadcaster();
+    $c = client();
+    $new = $c->post('/api/auth.php', ['action' => 'register', 'email' => 'new@example.test', 'password' => 'correct horse battery', 'display_name' => 'N']);
+    $dup = $c->post('/api/auth.php', ['action' => 'register', 'email' => $b['email'], 'password' => 'another long password', 'display_name' => 'N']);
+    check($new['body'] === $dup['body'] && $new['status'] === $dup['status'], 'responses differ');
+    expect(401, $c->post('/api/auth.php', ['action' => 'login', 'email' => 'new@example.test', 'password' => 'correct horse battery']), 'unverified login');
+    expect(401, $c->post('/api/auth.php', ['action' => 'login', 'email' => $b['email'], 'password' => 'another long password']), 'duplicate registration must not take over');
+};
+
+$tests['login rotates the session id; writes need the CSRF token'] = static function (): void {
+    $b = broadcaster();
+    $c = client();
+    $c->csrf();
+    $before = $c->cookie();
+    expect(200, $c->post('/api/auth.php', ['action' => 'login', 'email' => $b['email'], 'password' => 'correct horse battery']), 'login');
+    check($before !== null && $c->cookie() !== $before, 'session id was not rotated');
+    expect(403, $c->request('POST', '/api/studio.php', ['action' => 'create_org', 'name' => 'x']), 'missing CSRF');
+};
+
+$tests['password reset is single use and ends existing sessions'] = static function (): void {
+    $b = broadcaster();
+    Db::run('DELETE FROM rate_limits');
+    $c = client();
+    expect(200, $c->post('/api/auth.php', ['action' => 'request_reset', 'email' => $b['email']]), 'request');
+    $token = mail_token($b['email'], 'reset');
+    expect(200, $c->post('/api/auth.php', ['action' => 'reset', 'token' => $token, 'password' => 'a brand new password']), 'reset');
+    expect(400, $c->post('/api/auth.php', ['action' => 'reset', 'token' => $token, 'password' => 'a third password!']), 'token reuse');
+    expect(401, $b['c']->get('/api/studio.php?action=overview'), 'old session');
+    expect(200, $c->post('/api/auth.php', ['action' => 'login', 'email' => $b['email'], 'password' => 'a brand new password']), 'new password');
+};
+
+$tests['repeated login failures are rate limited'] = static function (): void {
+    Db::run('DELETE FROM rate_limits');
+    $c = client();
+    $last = null;
+    for ($i = 0; $i < 11; $i++) {
+        $last = $c->post('/api/auth.php', ['action' => 'login', 'email' => 'victim@example.test', 'password' => 'wrong wrong wrong']);
+    }
+    expect(429, $last, 'eleventh attempt');
+    Db::run('DELETE FROM rate_limits');
+};
+
+$tests['a free broadcaster shares an unlisted channel with anonymous viewers'] = static function (): void {
+    $b = on_air();
+    visibility($b, 'unlisted');
+    $anon = client();
+    $key = $b['share'];
+    $meta = expect(200, view($anon, $key, 'channels/c/meta.json'), 'meta');
+    check($meta['name'] === 'Night Owl' && isset($meta['anchor']), 'meta content');
+    $schedule = expect(200, view($anon, $key), 'schedule');
+    check($schedule['blocks'][0]['items'][0]['media_url'] === 'https://media.example.test/film.mp4', 'schedule item');
+    check($anon->cookie() === null, 'anonymous viewers must not get a cookie');
+    $catalog = expect(200, view($anon, $key, 'channels/c/catalog.json'), 'catalog');
+    $ref = $catalog['series'][0]['ref'];
+    $series = expect(200, view($anon, $key, substr($ref, 6)), 'series through the catalog ref');
+    check(count($series['episodes']) === 1, 'episode');
+    check(!str_contains(json_encode($series), 'secret note') && !str_contains(json_encode($series), $b['email']), 'rights notes or provenance leaked');
+    check(Channels::catalog() === [], 'unlisted channels are not in the catalog');
+};
+
+$tests['private channels need membership or an invitation'] = static function (): void {
+    $b = on_air();
+    $stranger = broadcaster();
+    $anon = client();
+    foreach ([$b['channel'], $b['share']] as $key) {
+        expect(404, view($anon, $key), 'anonymous');
+        expect(404, view($stranger['c'], $key), 'stranger');
+    }
+    expect(200, view($b['c'], $b['channel']), 'owner');
+    expect(200, studio($b, 'add_viewer', ['email' => $stranger['email']]), 'invite');
+    expect(200, view($stranger['c'], $b['channel']), 'invited viewer');
+    expect(404, $stranger['c']->get("/api/studio.php?action=channel&id={$b['channel']}"), 'viewing is not managing');
+    expect(200, studio($b, 'remove_viewer', ['email' => $stranger['email']]), 'revoke');
+    expect(404, view($stranger['c'], $b['channel']), 'revoked viewer');
+};
+
+$tests['revoking a share link and changing visibility take effect at once'] = static function (): void {
+    $b = on_air();
+    visibility($b, 'unlisted');
+    expect(200, view(client(), $b['share']), 'link works');
+    expect(200, studio($b, 'rotate_share_link'), 'rotate');
+    expect(404, view(client(), $b['share']), 'old link');
+    $new = Db::one('SELECT share_token FROM channels WHERE public_id = ?', [$b['channel']])['share_token'];
+    expect(200, view(client(), $new), 'new link');
+    visibility($b, 'private');
+    expect(404, view(client(), $new), 'private again');
+};
+
+$tests['tenants cannot read or change each other'] = static function (): void {
+    $a = on_air('network');
+    $b = on_air('network');
+    $as = ['c' => $b['c'], 'channel' => $a['channel']];
+    expect(404, $b['c']->get("/api/studio.php?action=channel&id={$a['channel']}"), 'read');
+    foreach (['publish', 'rotate_share_link'] as $action) {
+        expect(404, studio($as, $action), $action);
+    }
+    expect(404, studio($as, 'set_visibility', ['visibility' => 'unlisted']), 'visibility');
+    expect(404, add_video($as), 'add video');
+    expect(404, studio($as, 'save_programming', ['blocks' => []]), 'programming');
+    expect(404, studio($as, 'add_viewer', ['email' => $b['email']]), 'invite self');
+    expect(404, $b['c']->post('/api/studio.php', ['action' => 'create_channel', 'org_id' => $a['org'], 'name' => 'x']), 'create in other org');
+    expect(404, $b['c']->post('/api/studio.php', ['action' => 'add_member', 'org_id' => $a['org'], 'email' => $b['email'], 'role' => 'programmer']), 'join other org');
+    // A block may not point at a series outside the channel's own catalog.
+    $foreign = 'ch-' . substr($a['channel'], 0, 12);
+    expect(400, studio($b, 'save_programming', ['blocks' => [['id' => 'x', 'series_id' => $foreign, 'duration' => 3600]]]), 'foreign series');
+    check(Channels::listForUser(Db::one('SELECT * FROM users WHERE email = ?', [$b['email']]))[0]['id'] === $b['channel'], 'list is scoped');
+};
+
+$tests['gateway paths cannot escape the channel'] = static function (): void {
+    $b = on_air();
+    $other = on_air();
+    visibility($b, 'unlisted');
+    $otherSeries = 'ch-' . substr($other['channel'], 0, 12);
+    foreach (["series/$otherSeries/series.json", 'channels/c/programming.json', 'channels/c/../../../x', '..%2f..%2f.lock', 'channels/c/meta.json/../catalog.json'] as $path) {
+        expect(404, view(client(), $b['share'], $path), $path);
+    }
+};
+
+$tests['secrets and server internals are not served'] = static function (): void {
+    foreach (['/.git/config', '/.gitignore', '/server/app/Config.php', '/server/db/migrations/001_accounts.sql', '/server/config/plans.php', '/server/tools/admin.php', '/server/service-account.json', '/channels/comedy-club/.publish/x.json'] as $path) {
+        check(client()->get($path)['status'] === 404, "$path is served");
+    }
+    check(client()->get('/channels/channels.php')['status'] === 200, 'public pages still served');
+};
+
+$tests['roles limit what operators can do'] = static function (): void {
+    $b = on_air('professional');
+    $programmer = broadcaster();
+    expect(200, $b['c']->post('/api/studio.php', ['action' => 'add_member', 'org_id' => $b['org'], 'email' => $programmer['email'], 'role' => 'programmer']), 'add');
+    $as = ['c' => $programmer['c'], 'channel' => $b['channel']];
+    expect(200, studio($as, 'publish'), 'programmer publishes');
+    expect(403, add_video($as), 'programmer cannot add media');
+    expect(403, studio($as, 'set_visibility', ['visibility' => 'unlisted']), 'programmer cannot share');
+    $details = expect(200, $programmer['c']->get("/api/studio.php?action=channel&id={$b['channel']}"), 'details');
+    check($details['viewers'] === [], 'viewer emails are owner-only');
+    expect(200, $b['c']->post('/api/studio.php', ['action' => 'remove_member', 'org_id' => $b['org'], 'email' => $programmer['email']]), 'remove');
+    expect(404, studio($as, 'publish'), 'removed operator');
+};
+
+$tests['plan channel limits hold under concurrent requests'] = static function (): void {
+    $b = broadcaster();
+    $mh = curl_multi_init();
+    $handles = [];
+    $cookie = 'curtv_session=' . $b['c']->cookie();
+    for ($i = 0; $i < 8; $i++) {
+        $h = curl_init(Config::get('CRVIDEO_BASE_URL') . '/api/studio.php');
+        curl_setopt_array($h, [
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_COOKIE => $cookie,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-CSRF-Token: ' . $b['c']->csrf()],
+            CURLOPT_POSTFIELDS => json_encode(['action' => 'create_channel', 'org_id' => $b['org'], 'name' => "C$i"]),
+        ]);
+        curl_multi_add_handle($mh, $h);
+        $handles[] = $h;
+    }
+    do {
+        curl_multi_exec($mh, $running);
+        curl_multi_select($mh, 0.1);
+    } while ($running);
+    $codes = array_map(static fn ($h) => curl_getinfo($h, CURLINFO_HTTP_CODE), $handles);
+    $count = (int) Db::one('SELECT COUNT(*) n FROM channels c JOIN organizations o ON o.id = c.org_id WHERE o.public_id = ?', [$b['org']])['n'];
+    check($count === 1, "limit bypassed: $count channels, codes " . implode(',', $codes));
+};
+
+$tests['paying and choosing public does not list a channel; approval does'] = static function (): void {
+    $free = on_air();
+    expect(403, studio($free, 'set_visibility', ['visibility' => 'public']), 'free plan');
+    $b = on_air('independent');
+    visibility($b, 'public');
+    check(Channels::catalog() === [], 'listed without review');
+    expect(404, view(client(), $b['channel']), 'watchable without review');
+    Db::run("UPDATE channels SET review_state = 'approved' WHERE public_id = ?", [$b['channel']]);
+    $listed = expect(200, client()->get('/api/catalog.php'), 'catalog')['channels'];
+    check(array_column($listed, 'watch_key') === ['t-' . $b['channel']], 'not listed after approval');
+    expect(200, view(client(), $b['channel']), 'anonymous watches a public channel');
+    expect(404, view(client(), $b['share']), 'the unlisted link is not valid while public');
+    Db::run("UPDATE organizations SET plan = 'personal' WHERE public_id = ?", [$b['org']]);
+    check(Channels::catalog() === [], 'lapsed entitlement still listed');
+    expect(404, view(client(), $b['channel']), 'lapsed entitlement still public');
+    check(is_file(Orgs::workspace($b['org']) . '/channels/ch-' . substr($b['channel'], 0, 12) . '/schedule.json'), 'content must be kept');
+    Db::run("UPDATE organizations SET plan = 'independent' WHERE public_id = ?", [$b['org']]);
+    expect(200, add_video($b), 'new media');
+    check(Channels::catalog() === [], 'new media must go back to review');
+};
+
+$tests['suspended channels play for nobody'] = static function (): void {
+    $b = on_air();
+    visibility($b, 'unlisted');
+    Db::run("UPDATE channels SET review_state = 'suspended' WHERE public_id = ?", [$b['channel']]);
+    expect(404, view(client(), $b['share']), 'share link');
+    expect(404, view($b['c'], $b['channel']), 'owner');
+};
+
+$tests['video input is validated and needs a rights attestation'] = static function (): void {
+    $b = on_air();
+    foreach ([
+        ['url' => 'javascript:alert(1)'], ['url' => 'file:///etc/passwd.mp4'], ['url' => 'https://u:p@example.test/a.mp4'],
+        ['url' => 'https://example.test/page.html'], ['url' => 'https://youtube.com/watch?v=short'],
+        ['duration' => -1], ['duration' => 'long'], ['rights_attested' => false], ['rights_status' => 'unverified'],
+    ] as $bad) {
+        expect(400, add_video($b, $bad), json_encode($bad));
+    }
+    expect(200, add_video($b, ['url' => 'https://youtu.be/KfODG5REyss']), 'youtube');
+};
+
+$tests['recurring programming compiles with the existing publisher'] = static function (): void {
+    $b = on_air();
+    $series = 'ch-' . substr($b['channel'], 0, 12);
+    $block = [
+        'id' => 'nightly', 'type' => 'series', 'series_id' => $series, 'duration' => 3600,
+        'recurrence' => ['frequency' => 'daily', 'time' => '20:00', 'timezone' => 'America/Los_Angeles'],
+        'rotation' => ['mode' => 'sequential', 'loop' => true, 'anchor_date' => '2026-01-01'],
+    ];
+    expect(200, studio($b, 'save_programming', ['blocks' => [$block]]), 'save');
+    check(expect(200, studio($b, 'publish'), 'publish')['mode'] === 'programmed', 'mode');
+    visibility($b, 'unlisted');
+    $schedule = expect(200, view(client(), $b['share']), 'schedule');
+    check(!empty($schedule['programs']) && !isset($schedule['_publish']), 'compiled schedule');
+    check(!is_file(Orgs::workspace($b['org']) . "/channels/$series/.announcer"), 'no announcer work for tenants');
+};
+
+$tests['an imported channel airs the same schedule and leaves the original alone'] = static function () use ($repo): void {
+    $b = broadcaster('network');
+    $before = hash_file('sha256', "$repo/channels/comedy-club/schedule.json");
+    $id = import_legacy_channel($b['org'], 'comedy-club');
+    $workspace = Orgs::workspace($b['org']);
+    $original = json_decode((string) file_get_contents("$repo/channels/comedy-club/schedule.json"), true);
+    $token = Db::one('SELECT share_token FROM channels WHERE public_id = ?', [$id])['share_token'];
+    $served = expect(200, view(client(), $token), 'imported schedule');
+    check($served['blocks'] == $original['blocks'], 'schedule differs');
+    foreach (expect(200, view(client(), $token, 'channels/c/catalog.json'), 'catalog')['series'] as $entry) {
+        expect(200, view(client(), $token, substr($entry['ref'], 6)), $entry['ref']);
+    }
+    // Recompiling the copy gives what recompiling the original would.
+    $compile = static function (string $root) use ($repo): array {
+        $r = admin_run_subprocess([PHP_BINARY, "$repo/channels/publish.php", 'comedy-club', "--channels-root=$root", '--days=2', '--window-start=2027-01-01']);
+        check($r['exitCode'] === 0, $r['stderr']);
+        return json_decode((string) file_get_contents("$root/comedy-club/schedule.json"), true)['blocks'];
+    };
+    $copy = Config::dataDir() . '/original';
+    mkdir("$copy/channels", 0700, true);
+    channel_admin_copy_tree("$repo/channels/comedy-club", "$copy/channels/comedy-club");
+    @unlink("$copy/channels/comedy-club/announcer.json");
+    symlink("$repo/series", "$copy/series");
+    check($compile("$workspace/channels") == $compile("$copy/channels"), 'recompiled schedules differ');
+    check(hash_file('sha256', "$repo/channels/comedy-club/schedule.json") === $before, 'original was modified');
+};
+
+$tests['someone else re-registering an unverified email cannot plant their password'] = static function (): void {
+    $victim = client();
+    $attacker = client();
+    $reg = static fn (Client $c, string $pw) => $c->post('/api/auth.php', ['action' => 'register', 'email' => 'v@example.test', 'password' => $pw, 'display_name' => 'V']);
+    expect(200, $reg($victim, 'victim password 1'), 'victim');
+    expect(200, $reg($attacker, 'attacker password'), 'attacker');
+    $token = mail_token('v@example.test', 'verify');
+    expect(400, $victim->post('/api/auth.php', ['action' => 'verify', 'token' => $token, 'password' => 'victim password 1']), 'victim clicks the newest link');
+    expect(401, $attacker->post('/api/auth.php', ['action' => 'login', 'email' => 'v@example.test', 'password' => 'attacker password']), 'attacker sign-in');
+};
+
+$tests['free accounts cannot multiply channels or probe for accounts'] = static function (): void {
+    $b = broadcaster();
+    $other = broadcaster();
+    expect(403, $b['c']->post('/api/studio.php', ['action' => 'create_org', 'name' => 'second']), 'second free org');
+    $add = static fn (string $email) => $b['c']->post('/api/studio.php', ['action' => 'add_member', 'org_id' => $b['org'], 'email' => $email, 'role' => 'programmer']);
+    check($add($other['email'])['body'] === $add('nobody@example.test')['body'], 'reveals whether an account exists');
+};
+
+$tests['videos added later reach a programmed channel on the next publish'] = static function (): void {
+    $b = on_air();
+    $series = 'ch-' . substr($b['channel'], 0, 12);
+    $block = [
+        'id' => 'all-day', 'type' => 'series', 'series_id' => $series, 'duration' => 86400,
+        'recurrence' => ['frequency' => 'daily', 'time' => '00:00', 'timezone' => 'UTC'],
+        'rotation' => ['mode' => 'sequential', 'loop' => true, 'anchor_date' => '2026-01-01'],
+        'packing' => ['enabled' => true, 'mode' => 'sequential'],
+    ];
+    expect(200, studio($b, 'save_programming', ['blocks' => [$block]]), 'save');
+    expect(200, studio($b, 'publish'), 'first publish');
+    expect(200, add_video($b, ['title' => 'Second']), 'add');
+    expect(200, studio($b, 'publish'), 'second publish');
+    $json = (string) file_get_contents(Orgs::workspace($b['org']) . "/channels/$series/schedule.json");
+    check(str_contains($json, '"Second"'), 'the new video never airs');
+};
+
+$filter = $argv[1] ?? '';
+$passed = $failed = 0;
+foreach ($tests as $name => $test) {
+    if ($filter !== '' && !str_contains($name, $filter)) {
+        continue;
+    }
+    try {
+        Db::run('DELETE FROM rate_limits');
+        $test();
+        echo "PASS  $name\n";
+        $passed++;
+    } catch (Throwable $e) {
+        echo "FAIL  $name\n      {$e->getMessage()}\n";
+        $failed++;
+    }
+}
+echo "\n" . ($passed + $failed) . " tests, $passed passed, $failed failed.\n";
+if ($failed > 0) {
+    echo (string) file_get_contents("$tmp/server.log", false, null, max(0, filesize("$tmp/server.log") - 3000));
+}
+exit($failed > 0 ? 1 : 0);

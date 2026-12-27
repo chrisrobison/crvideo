@@ -176,7 +176,7 @@ function explorer_episode_index(string $seriesDir = ADMIN_SERIES_DIR): array
     return $out;
 }
 
-if (PHP_SAPI !== 'cli') {
+if (admin_is_entry_script(__FILE__)) {
     admin_require_auth();
 
     try {

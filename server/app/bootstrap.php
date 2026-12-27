@@ -1,0 +1,14 @@
+<?php
+declare(strict_types=1);
+
+// Account/tenancy layer. Requiring this file has no side effects.
+
+require_once __DIR__ . '/Config.php';
+require_once __DIR__ . '/Db.php';
+require_once __DIR__ . '/Http.php';
+require_once __DIR__ . '/Support.php';
+require_once __DIR__ . '/Auth.php';
+require_once __DIR__ . '/Orgs.php';
+require_once __DIR__ . '/Channels.php';
+require_once __DIR__ . '/Studio.php';
+require_once __DIR__ . '/Viewer.php';

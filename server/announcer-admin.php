@@ -29,12 +29,9 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 //     silently overwrites a human's wording (ScriptCache::approve()).
 //
 // See server/lib/AdminSupport.php for the shared access-control hook
-// (currently a no-op -- see docs/admin-ui.md) and the safe (argv-array,
-// never shell-string) subprocess runner. Same "no access control" posture
-// as channel-admin.php/series-admin.php: anyone who can reach this file
-// can view and change any channel's announcer config, trigger a real
-// `claude` CLI + Kokoro synthesis run (real cost/time), and edit cached
-// scripts.
+// (platform administrators only) and the safe (argv-array, never
+// shell-string) subprocess runner. Writing here can trigger a real `claude`
+// CLI + Kokoro run, so tenants must not reach it (see DEVELOPMENT_PLAN.md B4).
 //
 // GET  ?action=list                                                   -> every channel's config/announcements/queue
 // GET  ?action=voices&channel_id=ID                                   -> voices the channel's configured Kokoro server reports
@@ -408,7 +405,7 @@ function announcer_admin_approve_script(array $body, string $channelsDir = ADMIN
 // HTTP dispatch -- runs only when actually serving a web request, never
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
-if (PHP_SAPI !== 'cli') {
+if (admin_is_entry_script(__FILE__)) {
     admin_require_auth();
 
     try {

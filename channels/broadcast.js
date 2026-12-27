@@ -295,7 +295,10 @@ export async function listChannels() {
  *  returns each channel's meta.json) to skip refetching it. */
 export async function loadChannel(id, meta = null) {
   if (!CHANNEL_ID.test(id || "")) throw new Error(`Bad channel id: ${id}`);
-  const base = new URL(`${id}/`, CHANNELS_URL);
+  // "t-<32 hex>" is a broadcaster-account channel, readable only through
+  // view.php (which decides who may see it); any other id is a folder here.
+  const shared = /^t-([0-9a-f]{32})$/.exec(id);
+  const base = new URL(shared ? `../view.php/${shared[1]}/channels/c/` : `${id}/`, CHANNELS_URL);
   meta ??= await fetchJson(new URL("meta.json", base));
   const schedule = await fetchJson(new URL(meta.schedule || "schedule.json", base));
   const anchor = meta.anchor ? Date.parse(meta.anchor) / 1000 : 0;

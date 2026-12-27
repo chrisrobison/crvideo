@@ -13,7 +13,7 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 // publish) as a subprocess.
 //
 // See server/lib/AdminSupport.php for the shared access-control hook
-// (currently a no-op -- see docs/admin-ui.md), id/path whitelisting, and
+// (platform administrators only), id/path whitelisting, and
 // the safe (argv-array, never shell-string) subprocess runner.
 //
 // GET  ?action=list                                          -> every channel + its catalog series refs + programming blocks
@@ -409,7 +409,7 @@ function channel_admin_preview_schedule(array $body, string $channelsDir = ADMIN
 // HTTP dispatch -- runs only when actually serving a web request, never
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
-if (PHP_SAPI !== 'cli') {
+if (admin_is_entry_script(__FILE__)) {
     admin_require_auth();
 
     try {

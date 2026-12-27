@@ -13,7 +13,7 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 // one) as a subprocess, returning its summary output to the UI.
 //
 // See server/lib/AdminSupport.php for the shared access-control hook
-// (currently a no-op -- see docs/admin-ui.md), id/path whitelisting, and
+// (platform administrators only), id/path whitelisting, and
 // the safe (argv-array, never shell-string) subprocess runner.
 //
 // GET  ?action=list                                    -> every series + its episodes
@@ -268,7 +268,7 @@ function series_admin_new_import(array $body, string $seriesDir = ADMIN_SERIES_D
 // HTTP dispatch -- runs only when actually serving a web request, never
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
-if (PHP_SAPI !== 'cli') {
+if (admin_is_entry_script(__FILE__)) {
     admin_require_auth();
 
     try {

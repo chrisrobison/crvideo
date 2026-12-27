@@ -1,0 +1,26 @@
+# CURTV behind nginx + php-fpm. Adjust server_name, root and the fpm socket.
+# Untested against a live deployment: verify the deny rules with curl.
+server {
+    listen 443 ssl;
+    server_name tv.example.com;
+    root /srv/crvideo;
+    index index.html index.php;
+
+    # Secrets, local state and server internals (mirrors router.php).
+    location ~ /\.(?!well-known) { return 404; }
+    location ~ ^/server/(app|config|db|tools|tests)(/|$) { return 404; }
+    location ~ /tests/ { return 404; }
+    location ~* (\.(log|lock|sql|sh)|\.local\.php)$ { return 404; }
+    location ~* (?<!schedule\.json)\.bak$ { return 404; }
+    location ~* ^/server/(service-account\.json|publish-secret\.php)$ { return 404; }
+
+    # PATH_INFO is required by view.php.
+    location ~ \.php(/|$) {
+        fastcgi_split_path_info ^(.+\.php)(/.*)$;
+        if (!-f $document_root$fastcgi_script_name) { return 404; }
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+    }
+}

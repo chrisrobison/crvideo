@@ -1,0 +1,78 @@
+#!/usr/bin/env php
+<?php
+// Operator commands (until the Phase 4 administration UI).
+//
+//   php server/tools/admin.php create-admin <email>      (password from CRVIDEO_ADMIN_PASSWORD or stdin)
+//   php server/tools/admin.php list
+//   php server/tools/admin.php set-plan <org id> <personal|independent|professional|network>
+//   php server/tools/admin.php review <channel id> <submitted|under_review|changes_requested|approved|suspended|rejected>
+//   php server/tools/admin.php disable-user <email>
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+require __DIR__ . '/../app/bootstrap.php';
+
+$fail = static function (string $message): never {
+    fwrite(STDERR, "$message\n");
+    exit(1);
+};
+[$command, $a, $b] = array_slice($argv, 1) + [null, null, null];
+
+switch ($command) {
+    case 'create-admin':
+        $email = strtolower((string) $a);
+        filter_var($email, FILTER_VALIDATE_EMAIL) !== false || $fail('Give a valid email address.');
+        $password = getenv('CRVIDEO_ADMIN_PASSWORD') ?: rtrim((string) fgets(STDIN), "\r\n");
+        try {
+            Auth::newPassword(['password' => $password]);
+        } catch (ApiError $e) {
+            $fail($e->getMessage());
+        }
+        Db::run(
+            "INSERT INTO users (email, password_hash, display_name, platform_role, email_verified_at) VALUES (?, ?, 'Administrator', 'admin', NOW())
+             ON DUPLICATE KEY UPDATE platform_role = 'admin', password_hash = VALUES(password_hash), session_version = session_version + 1,
+             email_verified_at = COALESCE(email_verified_at, NOW()), disabled_at = NULL",
+            [$email, password_hash($password, PASSWORD_DEFAULT)],
+        );
+        Audit::log('operator.create_admin', null, null, $email);
+        echo "Administrator ready: $email\n";
+        break;
+
+    case 'list':
+        foreach (Db::all('SELECT public_id, name, plan FROM organizations ORDER BY name') as $o) {
+            echo "org     {$o['public_id']}  {$o['plan']}  {$o['name']}\n";
+        }
+        foreach (Db::all('SELECT public_id, name, visibility, review_state FROM channels ORDER BY name') as $c) {
+            echo "channel {$c['public_id']}  {$c['visibility']}/{$c['review_state']}  {$c['name']}\n";
+        }
+        break;
+
+    case 'set-plan':
+        isset((require __DIR__ . '/../config/plans.php')[(string) $b]) || $fail('Unknown plan.');
+        $org = Db::one('SELECT id FROM organizations WHERE public_id = ?', [(string) $a]) ?? $fail('No such organization.');
+        Db::run('UPDATE organizations SET plan = ? WHERE id = ?', [$b, $org['id']]);
+        Audit::log('operator.set_plan', null, (int) $org['id'], (string) $b);
+        echo "Plan set to $b.\n";
+        break;
+
+    case 'review':
+        in_array($b, ['submitted', 'under_review', 'changes_requested', 'approved', 'suspended', 'rejected'], true) || $fail('Unknown review state.');
+        $channel = Db::one('SELECT id, org_id, public_id FROM channels WHERE public_id = ?', [(string) $a]) ?? $fail('No such channel.');
+        Db::run('UPDATE channels SET review_state = ? WHERE id = ?', [$b, $channel['id']]);
+        Audit::log('operator.review', null, (int) $channel['org_id'], "{$channel['public_id']}:$b");
+        echo "Review state set to $b.\n";
+        break;
+
+    case 'disable-user':
+        Db::run('UPDATE users SET disabled_at = NOW(), session_version = session_version + 1 WHERE email = ?', [strtolower((string) $a)])->rowCount() === 1
+            || $fail('No such user.');
+        Audit::log('operator.disable_user', null, null, (string) $a);
+        echo "Disabled.\n";
+        break;
+
+    default:
+        $fail('Commands: create-admin, list, set-plan, review, disable-user (see the header of this file).');
+}

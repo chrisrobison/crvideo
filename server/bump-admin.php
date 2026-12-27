@@ -8,7 +8,7 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 // Backend for the admin UI's "Bumps" section (see bumps/README.md) -- a
 // sibling to server/announcer-admin.php/channel-admin.php/series-admin.php,
 // same posture: one PHP file per editorial domain, dual CLI/HTTP mode
-// (PHP_SAPI guard at the bottom), no access control (see docs/admin-ui.md).
+// (PHP_SAPI guard at the bottom), platform administrators only.
 //
 // A "bump" (bumps/<id>.json) pairs a background (a real video/image file
 // under media/, or a plain color) with 0-2 looping background-audio layers
@@ -583,7 +583,7 @@ function bump_admin_list_schedules(string $channelsDir = ADMIN_CHANNELS_DIR): ar
 // HTTP dispatch -- runs only when actually serving a web request, never
 // when this file is `require`d by the test suite (SAPI is "cli" there).
 // ---------------------------------------------------------------------
-if (PHP_SAPI !== 'cli') {
+if (admin_is_entry_script(__FILE__)) {
     admin_require_auth();
 
     try {
