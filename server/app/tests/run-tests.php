@@ -34,13 +34,14 @@ $env = [
     'FAKE_SQUARE_STATE' => "$tmp/square.json",
 ];
 // Storage tests run against a real S3 server: MinIO, named by CRVIDEO_TEST_MINIO.
+$minioPassword = bin2hex(random_bytes(12)); // the local test double only
 $minio = getenv('CRVIDEO_TEST_MINIO') ?: '';
 if ($minio !== '') {
     $env += [
         'CRVIDEO_R2_ENDPOINT' => 'http://127.0.0.1:' . ($port + 2),
         'CRVIDEO_R2_BUCKET' => 'curtv-test',
         'CRVIDEO_R2_ACCESS_KEY_ID' => 'testaccess',
-        'CRVIDEO_R2_SECRET_ACCESS_KEY' => 'testsecret123',
+        'CRVIDEO_R2_SECRET_ACCESS_KEY' => $minioPassword,
         'CRVIDEO_R2_REGION' => 'us-east-1',
     ];
 }
@@ -81,7 +82,7 @@ if ($minio !== '') {
         [1 => ['file', "$tmp/minio.log", 'w'], 2 => ['file', "$tmp/minio.log", 'a']],
         $s3Pipes,
         $repo,
-        ['MINIO_UPDATE' => 'off', 'MINIO_ROOT_USER' => 'testaccess', 'MINIO_ROOT_PASSWORD' => 'testsecret123', 'PATH' => (string) getenv('PATH'), 'HOME' => $tmp],
+        ['MINIO_UPDATE' => 'off', 'MINIO_ROOT_USER' => 'testaccess', 'MINIO_ROOT_PASSWORD' => $minioPassword, 'PATH' => (string) getenv('PATH'), 'HOME' => $tmp],
     );
     register_shutdown_function(static function () use (&$s3Server): void {
         proc_terminate($s3Server, 9);
