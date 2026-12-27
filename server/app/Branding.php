@@ -19,6 +19,16 @@ final class Branding
                 static fn ($t) => is_string($t) ? mb_substr(trim($t), 0, 40) : '', $tags,
             )))), 0, 20);
         }
+        if (array_key_exists('technical_requirements', $body)) {
+            $meta['technical_requirements'] = Input::string($body, 'technical_requirements', 500, false);
+        }
+        if (array_key_exists('regions', $body)) {
+            $regions = is_string($body['regions']) ? preg_split('/[\s,]+/', strtoupper($body['regions']), -1, PREG_SPLIT_NO_EMPTY) : [];
+            if (array_filter($regions, static fn (string $r) => preg_match('/^[A-Z]{2}$/', $r) !== 1) !== []) {
+                throw new ApiError('Regions are two-letter country codes.');
+            }
+            $meta['regions'] = array_slice(array_values(array_unique($regions)), 0, 60);
+        }
         $theme = null;
         if (isset($body['accent'])) {
             if (!is_string($body['accent']) || preg_match('/^#[0-9a-fA-F]{6}$/', $body['accent']) !== 1) {

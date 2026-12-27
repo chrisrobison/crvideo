@@ -68,6 +68,15 @@ php -S 127.0.0.1:8844     # PHP 8.2.35 CLI
 
 Then `http://127.0.0.1:8844/channels/`, `/channels/channel.html?ch=science`, `/channels/browse.html` and `/scheduler/` loaded and rendered. The `php -S localhost:8080` form in [Quick start](#quick-start) below was not run (the port differs, nothing else), and live playback needs outside network access, which was not tested.
 
+## Broadcaster accounts
+
+Viewing stays free and anonymous. With a database configured, CURTV also offers
+broadcaster accounts, review and a public catalog, Square billing, optional R2
+storage and analytics. Start with [`docs/deployment.md`](docs/deployment.md) and
+[`docs/onboarding.md`](docs/onboarding.md); status and unverified integrations
+are in [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md). Platform tests:
+`php server/app/tests/run-tests.php` and `tests/e2e/run.sh`.
+
 ## Tests
 
 The commands in [Testing](#testing) below were run in a checkout of this repository with these results:

@@ -65,7 +65,7 @@ final class Viewer
                 glob("$ws/bumps/*.json") ?: [],
             )))];
         }
-        $files = 'meta|schedule|catalog|programming|continuity|announcements|bump-schedule|theme';
+        $files = 'meta|schedule|guide|catalog|programming|continuity|announcements|bump-schedule|theme';
         if (preg_match("#^channels/$id/(?:$files)\\.json$#", $path) === 1
             || preg_match("#^channels/$id/schedule\\.json\\.bak$#", $path) === 1
             || preg_match("#^series/$id/series\\.json$#", $path) === 1
@@ -119,7 +119,7 @@ final class Viewer
             }
             return Moderation::filterSchedule(array_diff_key($schedule, ['_publish' => 1, '_studio' => 1]), $channel, self::publicAudience($channel), $fillers);
         }
-        if (in_array($path, ['channels/c/theme.json', 'channels/c/bump-schedule.json', 'channels/c/announcements.json'], true)) {
+        if (in_array($path, ['channels/c/guide.json', 'channels/c/theme.json', 'channels/c/bump-schedule.json', 'channels/c/announcements.json'], true)) {
             return $read("$dir/" . basename($path));
         }
         if (preg_match('#^bumps/([a-z0-9][a-z0-9-]{0,59})\.json$#', $path, $m) === 1) {
@@ -130,7 +130,7 @@ final class Viewer
         if ($path === 'channels/c/meta.json') {
             $meta = $read("$dir/meta.json");
             return $meta === null ? null : ['name' => $channel['name']]
-                + array_intersect_key($meta, array_flip(['description', 'anchor', 'theme', 'fixAllCapsTitles', 'logo', 'category', 'tags', 'editorial_statement', 'programmer']));
+                + array_intersect_key($meta, array_flip(['description', 'anchor', 'theme', 'fixAllCapsTitles', 'logo', 'category', 'tags', 'editorial_statement', 'programmer', 'guide', 'regions', 'technical_requirements']));
         }
         $catalog = $read("$dir/catalog.json");
         if ($catalog === null) {

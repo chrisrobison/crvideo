@@ -14,6 +14,7 @@ $jobs = [
     'expired uploads' => static fn (): int => Storage::expire(),
     'source revalidation' => static fn (): int => Moderation::revalidate(),
     'report retention' => static fn (): int => Complaints::purge(),
+    'analytics retention' => static fn (): int => Metrics::purge(),
 ];
 $failed = false;
 foreach ($jobs as $name => $job) {
@@ -27,4 +28,5 @@ foreach ($jobs as $name => $job) {
         $failed = true;
     }
 }
+Health::heartbeat($failed);
 exit($failed ? 1 : 0);

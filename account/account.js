@@ -131,6 +131,38 @@ function billingPanel(org, kind = "plan") {
   return el("details", { ontoggle() { if (this.open) run(load); } }, el("summary", {}, kind === "storage" ? "Storage plan" : "Plan and billing"), body);
 }
 
+function analyticsPanel(c) {
+  const body = el("div");
+  let period = "weekly";
+  const load = async () => {
+    const { report } = await request(`../api/studio.php?action=analytics&id=${c.id}&period=${period}`);
+    const facts = [["Tune-ins", report.tune_ins], ["Viewing sessions", report.viewing_sessions], ["Minutes watched", report.minutes],
+      ["Peak concurrent viewers", report.peak_concurrent], ["Average session (minutes)", report.average_session_minutes],
+      ["Playback errors", report.playback_errors], ["Added to lineups", report.lineup_adds], ["Removed from lineups", report.lineup_removes]];
+    body.replaceChildren(
+      ...["daily", "weekly", "monthly"].map((p) => button(p, async () => { period = p; await load(); }, true)),
+      el("p", { className: "muted" }, `Last ${report.period_days} day(s). ${report.notes}`),
+      el("ul", {}, ...facts.filter(([, v]) => v !== undefined).map(([k, v]) => el("li", {}, `${k}: ${v}`))),
+      el("h3", {}, "Most watched"),
+      el("ol", {}, ...report.programs.map((p) => el("li", {}, `${p.title}: ${p.minutes} min`))),
+      el("a", { href: `../api/export.php?id=${c.id}&period=${period}` }, "Download CSV"),
+    );
+  };
+  return el("details", { ontoggle(e) { if (e.target === this && this.open) run(load); } }, el("summary", {}, "Analytics"), body);
+}
+
+function guidePanel(send, reload) {
+  const file = el("input", { type: "file", accept: ".xml,.xmltv,text/xml", ariaLabel: "XMLTV file" });
+  const id = el("input", { ariaLabel: "XMLTV channel id", placeholder: "XMLTV channel id (if the file has several)" });
+  file.onchange = () => run(async () => {
+    const r = await send("import_guide", { xmltv: await file.files[0].text(), xmltv_channel: id.value });
+    file.value = "";
+    await reload(`Imported ${r.programmes} programmes.`);
+  });
+  return el("details", {}, el("summary", {}, "Program guide (XMLTV)"),
+    el("p", { className: "muted" }, "For live feeds: the guide shows these programmes. It does not change what plays."), id, file);
+}
+
 function reportsPanel(org) {
   const body = el("div");
   const load = async () => {
@@ -353,9 +385,13 @@ function channelCard(c) {
             ["category", "Category", { value: b.category || "", required: false }],
             ["tags", "Tags (comma separated)", { value: (b.tags || []).join(", "), required: false }],
             ["accent", "Accent colour", { type: "color", value: "#4dd8e6" }],
+            ["regions", "Available in (country codes, empty for everywhere)", { value: (b.regions || []).join(", "), required: false }],
+            ["technical_requirements", "Playback requirements", { value: b.technical_requirements || "", required: false }],
           ], "Save", async (v) => { await send("update_channel", v); await start(); say("Saved."); }),
           el("label", {}, "Logo (PNG, JPEG or WebP, up to 175 KB)", logo),
         ),
+        analyticsPanel(c),
+        guidePanel(send, reload),
         el("details", {}, el("summary", {}, "Embed on your site"),
           el("p", {}, "Visibility rules still apply: a private channel only plays for signed-in, invited viewers."),
           el("code", {}, embed)),

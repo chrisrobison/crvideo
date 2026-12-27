@@ -46,6 +46,7 @@
 // player.program.changed, player.bump.started / player.bump.ended. Nothing
 // per-frame (video time, <cr-bump>'s bump-time) is published.
 
+import { meter } from "./analytics.js";
 import {
   CHANNEL_ID, listChannels, loadChannel, loadCatalog, loadTheme, loadAnnouncements, loadBumpSchedule, loadBumpDefinitionsFor,
   airings, nextProgram, now, clock, minutesLeft, BroadcastPlayer,
@@ -249,7 +250,13 @@ export class ChannelPlayer extends HTMLElementBase {
     this.player.start();
     this._wake();
     if (!this._everySecond) {
-      this._everySecond = setInterval(() => { this._renderInfo(); this._publishPlayerState(); }, 1000);
+      this._meter ??= meter();
+      this._everySecond = setInterval(() => {
+        this._renderInfo();
+        this._publishPlayerState();
+        // Guide previews are not counted as viewing.
+        if (!this.compact) this._meter(this._channel?.id ?? null, this.player.state, this.player.airing?.title ?? null);
+      }, 1000);
     }
     if (!this.compact) document.addEventListener("keydown", this._boundKeydown);
   }

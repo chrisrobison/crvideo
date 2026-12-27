@@ -38,6 +38,7 @@ final class Admin
                  FROM organizations o ORDER BY o.id DESC LIMIT $limit",
             )],
             'audit' => ['entries' => Db::all("SELECT a.action, a.target, a.created_at, u.email AS actor FROM audit_log a LEFT JOIN users u ON u.id = a.actor_user_id ORDER BY a.id DESC LIMIT $limit")],
+            'health' => Health::check(),
             default => throw new ApiError('Unknown action.', 404),
         };
     }

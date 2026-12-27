@@ -46,7 +46,7 @@ final class Studio
             'scheduled' => Db::all('SELECT id, publish_at, error FROM scheduled_publishes WHERE channel_id = ? AND done_at IS NULL ORDER BY publish_at', [$channel['id']]),
             'branding' => array_intersect_key(
                 self::readJson("$ws/channels/{$channel['slug']}/meta.json") ?? [],
-                array_flip(['name', 'description', 'category', 'tags', 'editorial_statement', 'programmer', 'logo']),
+                array_flip(['name', 'description', 'category', 'tags', 'editorial_statement', 'programmer', 'logo', 'regions', 'technical_requirements']),
             ),
             'blocks' => $programming['blocks'] ?? [],
             'viewers' => $viewers,

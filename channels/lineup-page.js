@@ -1,6 +1,7 @@
 import { listChannels, listHouseChannels } from "./broadcast.js";
 import { move, resetLineup, savedLineup, saveLineup } from "./lineup.js";
 import { api, el, statusLine } from "../js/dom.js";
+import { report } from "./analytics.js";
 import "./viewer/nav.js";
 
 const { say, run } = statusLine();
@@ -36,7 +37,10 @@ async function renderMine() {
         `${fav ? "Remove" : "Add"} ${name} ${fav ? "from" : "to"} favourites`),
       button("↑", () => change((l) => ({ ...l, channels: move(l.channels, id, -1) }), "Moved."), `Move ${name} up`),
       button("↓", () => change((l) => ({ ...l, channels: move(l.channels, id, 1) }), "Moved."), `Move ${name} down`),
-      button("Remove", () => change((l) => ({ channels: l.channels.filter((x) => x !== id), favorites: l.favorites.filter((x) => x !== id) }), `${name} removed.`), `Remove ${name}`));
+      button("Remove", async () => {
+        report("remove", id);
+        await change((l) => ({ channels: l.channels.filter((x) => x !== id), favorites: l.favorites.filter((x) => x !== id) }), `${name} removed.`);
+      }, `Remove ${name}`));
   });
   const favorites = lineup.favorites.filter((id) => lineup.channels.includes(id));
   $("mine").replaceChildren(el("section", {},
@@ -59,10 +63,15 @@ function card(channel, inLineup) {
     el("h3", {}, channel.logo ? el("img", { src: channel.logo, alt: "", className: "logo" }) : null, channel.name),
     el("p", { className: "muted" }, [channel.programmer, channel.category, ...channel.tags].filter(Boolean).join(" · ")),
     channel.description ? el("p", {}, channel.description) : null,
+    channel.regions?.length ? el("p", { className: "muted" }, `Available in: ${channel.regions.join(", ")}`) : null,
+    channel.technical_requirements ? el("p", { className: "muted" }, `Requires: ${channel.technical_requirements}`) : null,
     channel.editorial_statement ? el("details", {}, el("summary", {}, "Editorial philosophy"), el("p", {}, channel.editorial_statement)) : null,
     el("a", { href: `watch.html?ch=${channel.id}` }, "Preview"), " ",
     inLineup ? el("span", { className: "muted" }, "In your lineup")
-      : button("Add to my lineup", () => change((l) => ({ ...l, channels: [...l.channels, channel.id] }), `${channel.name} added.`), `Add ${channel.name} to my lineup`));
+      : button("Add to my lineup", async () => {
+      report("add", channel.id);
+      await change((l) => ({ ...l, channels: [...l.channels, channel.id] }), `${channel.name} added.`);
+    }, `Add ${channel.name} to my lineup`));
 }
 
 async function renderCatalog() {

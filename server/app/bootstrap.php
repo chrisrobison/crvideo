@@ -26,3 +26,6 @@ require_once __DIR__ . '/Complaints.php';
 require_once __DIR__ . '/Lineups.php';
 require_once __DIR__ . '/Catalog.php';
 require_once __DIR__ . '/Admin.php';
+require_once __DIR__ . '/Metrics.php';
+require_once __DIR__ . '/Guide.php';
+require_once __DIR__ . '/Health.php';

@@ -1053,6 +1053,64 @@ $tests['catalog search, curated lineups and viewer lineup sync'] = static functi
     expect(401, client()->get('/api/lineup.php?action=get'), 'account only');
 };
 
+$tests['analytics: anonymous aggregate counts, plan-gated reports and CSV'] = static function (): void {
+    $b = on_air('professional');
+    visibility($b, 'unlisted');
+    $send = static fn (array $e) => client()->request('POST', '/api/metrics.php', $e + ['session' => str_repeat('a', 32), 'channel' => 't-' . $b['share']]);
+    expect(204, $send(['event' => 'tune', 'program' => '=Film']), 'tune');
+    expect(204, $send(['event' => 'beat', 'program' => '=Film']), 'beat');
+    expect(204, $send(['event' => 'beat', 'program' => '=Film']), 'repeat in the same minute');
+    expect(204, $send(['event' => 'error']), 'error');
+    expect(400, $send(['event' => 'nope']), 'bad event');
+    expect(400, $send(['event' => 'tune', 'channel' => 't-' . str_repeat('0', 32)]), 'unknown channel');
+    $r = expect(200, $b['c']->get("/api/studio.php?action=analytics&id={$b['channel']}&period=daily"), 'report')['report'];
+    check($r['tune_ins'] === 1 && $r['minutes'] === 1 && $r['viewing_sessions'] === 1 && $r['playback_errors'] === 1 && $r['peak_concurrent'] === 1, json_encode($r));
+    $csv = $b['c']->get("/api/export.php?id={$b['channel']}&period=daily");
+    check($csv['status'] === 200 && str_contains($csv['raw'], "'=Film"), 'CSV neutralises formulas: ' . $csv['raw']);
+    $free = on_air();
+    expect(403, $free['c']->get("/api/studio.php?action=analytics&id={$free['channel']}"), 'personal plan');
+    expect(404, $free['c']->get("/api/studio.php?action=analytics&id={$b['channel']}"), 'other tenant');
+    expect(401, client()->get("/api/export.php?id={$b['channel']}"), 'anonymous');
+    check(!str_contains(json_encode(Db::all('SELECT * FROM metrics_sessions')), str_repeat('a', 32)), 'session ids are hashed');
+};
+
+$tests['XMLTV guide import is scoped, bounded and refuses entities'] = static function (): void {
+    $b = on_air('independent');
+    $start = gmdate('YmdHis', time() + 3600) . ' +0000';
+    $stop = gmdate('YmdHis', time() + 7200) . ' +0000';
+    $xml = "<?xml version=\"1.0\"?><!DOCTYPE tv SYSTEM \"xmltv.dtd\"><tv><programme channel=\"one\" start=\"$start\" stop=\"$stop\"><title>Evening News</title><desc>Today.</desc></programme></tv>";
+    check(expect(200, studio($b, 'import_guide', ['xmltv' => $xml]), 'import')['programmes'] === 1, 'count');
+    visibility($b, 'unlisted');
+    check(expect(200, view(client(), $b['share'], 'channels/c/meta.json'), 'meta')['guide'] === 'guide.json', 'meta points at the guide');
+    check(expect(200, view(client(), $b['share'], 'channels/c/guide.json'), 'guide')['programmes'][0]['title'] === 'Evening News', 'served');
+    expect(400, studio($b, 'import_guide', ['xmltv' => '<!DOCTYPE tv [<!ENTITY x SYSTEM "file:///etc/passwd">]><tv/>']), 'entities');
+    expect(400, studio($b, 'import_guide', ['xmltv' => '<html/>']), 'not xmltv');
+    expect(404, studio(on_air(), 'import_guide', ['channel_id' => $b['channel'], 'xmltv' => $xml]), 'other tenant');
+};
+
+$tests['health is for administrators and reports cron'] = static function (): void {
+    expect(403, reviewer()['c']->get('/api/admin.php?action=health'), 'reviewer');
+    Health::heartbeat(false);
+    $h = expect(200, reviewer('admin')['c']->get('/api/admin.php?action=health'), 'health');
+    check($h['checks']['cron_ran_recently'] === true && $h['checks']['data_directory_writable'] === true, json_encode($h));
+};
+
+$tests['security sweep: private APIs refuse anonymous callers and internals are not served'] = static function (): void {
+    $public = ['auth', 'blocklist', 'catalog', 'metrics', 'report', 'square-webhook'];
+    foreach (glob(__DIR__ . '/../../../api/*.php') as $file) {
+        $name = basename($file, '.php');
+        if (!in_array($name, $public, true)) {
+            expect(401, client()->get("/api/$name.php?action=overview"), "$name GET");
+            $post = client()->request('POST', "/api/$name.php", ['action' => 'x']);
+            check(in_array($post['status'], [401, 403], true), "$name POST returned {$post['status']}");
+        }
+    }
+    foreach (['/server/app/Config.php', '/server/config.local.php', '/server/db/migrations/001_accounts.sql', '/server/tools/backup.php',
+        '/.git/config', '/server/app/tests/run-tests.php', '/tests/e2e/smoke.js', '/.github/workflows/ci.yml'] as $path) {
+        expect(404, client()->get($path), $path);
+    }
+};
+
 $filter = $argv[1] ?? '';
 $passed = $failed = 0;
 foreach ($tests as $name => $test) {

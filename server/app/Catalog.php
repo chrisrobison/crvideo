@@ -30,6 +30,8 @@ final class Catalog
                 'category' => (string) ($meta['category'] ?? ''),
                 'tags' => array_values((array) ($meta['tags'] ?? [])),
                 'logo' => isset($meta['logo']) ? "view.php/{$c['public_id']}/channels/c/{$meta['logo']}" : null,
+                'regions' => array_values((array) ($meta['regions'] ?? [])),
+                'technical_requirements' => (string) ($meta['technical_requirements'] ?? ''),
                 'featured' => (bool) $c['featured'],
                 'listed_at' => (int) $c['listed_at'],
             ];

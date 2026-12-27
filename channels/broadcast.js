@@ -293,6 +293,18 @@ export function nextProgram(tl, t = now()) {
   return airings(tl, t, t + tl.cycle).find((a) => a.startsAt > t && a.playable) || null;
 }
 
+/** A non-repeating timeline from imported guide data ({programmes:[{start,stop,title,description}]}). */
+export function buildGuideTimeline(guide) {
+  const list = (guide?.programmes || []).filter((p) => p.stop > p.start);
+  if (!list.length) return null;
+  const anchor = list[0].start;
+  const entries = list.map((p) => ({
+    type: "video", id: null, title: p.title, description: p.description || null, playable: true,
+    start: p.start - anchor, end: p.stop - anchor,
+  }));
+  return { entries, cycle: entries[entries.length - 1].end + 10 * 365 * 86400, anchor };
+}
+
 // ---------- channels ----------
 
 /** This site's own channels, ignoring the viewer's lineup. */
@@ -370,6 +382,8 @@ export async function loadChannel(id, meta = null) {
   // view.php already filters broadcaster channels.
   if (!shared) schedule = applyBlocklist(schedule, await loadBlocklist());
   const anchor = meta.anchor ? Date.parse(meta.anchor) / 1000 : 0;
+  // An imported TV guide (XMLTV) describes what a live feed is showing.
+  const guide = meta.guide ? await fetchJson(new URL(meta.guide, base)).catch(() => null) : null;
   // Opt-in per channel: meta.json's "fixAllCapsTitles" runs titles through
   // fixShoutingTitle(), for imports whose source titles are inconsistently
   // all-caps.
@@ -399,7 +413,7 @@ export async function loadChannel(id, meta = null) {
     bumpsUrl: new URL(shared ? "../../bumps/" : "../bumps/", shared ? base : CHANNELS_URL).href,
     timeline: buildTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
     // Guide-only projection (see buildEpgTimeline()); BroadcastPlayer never reads it.
-    epgTimeline: buildEpgTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
+    epgTimeline: buildGuideTimeline(guide) ?? buildEpgTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
   };
 }
 

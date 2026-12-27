@@ -9,6 +9,7 @@ Http::api(
     static function (string $action): array {
         $user = Auth::requireUser();
         return match ($action) {
+            'analytics' => ['report' => Metrics::report($user, $_GET['id'] ?? null, (string) ($_GET['period'] ?? 'weekly'))],
             'overview' => ['orgs' => Orgs::forUser($user), 'channels' => Channels::listForUser($user), 'announcements' => Admin::announcements('broadcasters')],
             'reports' => ['reports' => Complaints::forOrg($user, $_GET['org_id'] ?? null)],
             'channel' => Studio::details($user, $_GET['id'] ?? null),
@@ -40,6 +41,7 @@ Http::api(
             'copy_programming' => Studio::copyProgramming($user, $body),
             'update_channel' => (array) Branding::update($user, $body),
             'upload_logo' => Branding::logo($user, $body),
+            'import_guide' => Guide::import($user, $body),
             'counter_notice' => (array) Complaints::counterNotice($user, $body),
             'delete_channel' => (array) Channels::delete($user, $body),
             default => throw new ApiError('Unknown action.', 404),

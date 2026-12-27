@@ -73,6 +73,11 @@ const views = {
     section("Storage", [button("Reconcile storage with the database", async () => { const r = await post("reconcile_storage", {}); say(JSON.stringify(r)); })]));
   },
 
+  async Health() {
+    const { ok, checks } = await get("health");
+    app.replaceChildren(section(ok ? "Healthy" : "Needs attention", Object.entries(checks).map(([k, v]) => el("div", {}, `${k.replaceAll("_", " ")}: ${v}`))));
+  },
+
   async Lineups() {
     const kind = select(["default", "bundle"], "default");
     const region = input({ maxLength: 2, placeholder: "US, or empty for everywhere" });
