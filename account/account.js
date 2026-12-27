@@ -78,6 +78,7 @@ async function dashboard(user) {
   for (const org of orgs) {
     const box = el("section", {}, el("h2", {}, org.name), el("p", { className: "muted" }, `${org.limits.label} plan · your role: ${org.role}`));
     box.append(el("p", {}, el("a", { href: `../scheduler/?org=${org.id}` }, "Open Studio (programming, schedule, Bump Studio, Explorer)")));
+    if (org.role === "owner") box.append(billingPanel(org));
     for (const c of channels.filter((x) => x.org_id === org.id)) box.append(channelCard(c));
     if (org.role === "owner") {
       box.append(
@@ -97,6 +98,32 @@ async function dashboard(user) {
 
 function watchUrl(key) {
   return new URL(`../channels/watch.html?ch=${key}`, location.href).href;
+}
+
+function billingPanel(org) {
+  const body = el("div");
+  const send = (action, data = {}) => request("../api/billing.php", { action, org_id: org.id, ...data });
+  const load = async (message) => {
+    const b = await request(`../api/billing.php?action=status&org_id=${org.id}`);
+    const paid = ["ACTIVE", "PENDING"].includes(b.status) && !b.cancel_date;
+    const day = (t) => new Date(t * 1000).toLocaleDateString();
+    body.replaceChildren(...[
+      el("p", {}, `Current plan: ${b.plans[b.plan].label}.`,
+        b.complimentary ? " Granted by CURTV." : "",
+        b.cancel_date ? ` Cancelled; paid through ${b.charged_through || b.cancel_date}.` : "",
+        b.past_due_until ? ` Payment failed: update payment before ${day(b.past_due_until)} to keep your plan. Nothing is deleted.` : ""),
+      b.available ? null : el("p", { className: "muted" }, "Online payment is not set up on this server."),
+      ...(!b.available ? [] : Object.entries(b.plans).filter(([key, p]) => p.price_usd > 0 && !(paid && key === b.subscribed_plan)).map(([key, p]) =>
+        button(`${paid ? "Switch to" : "Subscribe to"} ${p.label}: $${p.price_usd}/month, ${p.channels} channel${p.channels > 1 ? "s" : ""}`, async () => {
+          if (paid) { await send("change_plan", { plan: key }); await load("Plan change requested; it applies at your next billing date."); }
+          else location.href = (await send("checkout", { plan: key })).url;
+        }, true))),
+      paid && b.available ? button("Cancel subscription", async () => { await send("cancel"); await load("Cancelled. Your plan lasts until the paid period ends."); }, true) : null,
+      b.available ? button("Refresh billing status", async () => { await send("refresh"); await start(); say("Billing status refreshed."); }, true) : null,
+    ].filter(Boolean));
+    if (message) say(message);
+  };
+  return el("details", { ontoggle() { if (this.open) run(load); } }, el("summary", {}, "Plan and billing"), body);
 }
 
 function channelCard(c) {

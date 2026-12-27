@@ -4,7 +4,8 @@
 //
 //   php server/tools/admin.php create-admin <email>      (password from CRVIDEO_ADMIN_PASSWORD or stdin)
 //   php server/tools/admin.php list
-//   php server/tools/admin.php set-plan <org id> <personal|independent|professional|network>
+//   php server/tools/admin.php set-plan <org id> <personal|independent|professional|network> [until] [reason]
+//   php server/tools/admin.php clear-plan <org id>      (back to what billing says)
 //   php server/tools/admin.php review <channel id> <submitted|under_review|changes_requested|approved|suspended|rejected>
 //   php server/tools/admin.php disable-user <email>
 declare(strict_types=1);
@@ -50,11 +51,19 @@ switch ($command) {
         }
         break;
 
+    case 'clear-plan':
+        $org = Db::one('SELECT id FROM organizations WHERE public_id = ?', [(string) $a]) ?? $fail('No such organization.');
+        Billing::override((int) $org['id'], null, null, null);
+        echo "Override removed.\n";
+        break;
+
     case 'set-plan':
         isset((require __DIR__ . '/../config/plans.php')[(string) $b]) || $fail('Unknown plan.');
         $org = Db::one('SELECT id FROM organizations WHERE public_id = ?', [(string) $a]) ?? $fail('No such organization.');
-        Db::run('UPDATE organizations SET plan = ? WHERE id = ?', [$b, $org['id']]);
-        Audit::log('operator.set_plan', null, (int) $org['id'], (string) $b);
+        // An override, so a later billing sync does not undo it.
+        $until = isset($argv[4]) ? strtotime($argv[4]) : null;
+        $until === false && $fail('Unreadable end date.');
+        Billing::override((int) $org['id'], (string) $b, $until, $argv[5] ?? 'set by operator');
         echo "Plan set to $b.\n";
         break;
 

@@ -6,7 +6,7 @@ final class Orgs
 {
     /** role => permissions. The single place authorization is defined. */
     public const PERMISSIONS = [
-        'owner' => ['channel.view', 'channel.create', 'channel.settings', 'members.manage', 'media.edit', 'schedule.edit', 'publish'],
+        'owner' => ['channel.view', 'channel.create', 'channel.settings', 'members.manage', 'billing.manage', 'media.edit', 'schedule.edit', 'publish'],
         'programmer' => ['channel.view', 'schedule.edit', 'publish'],
         'media_manager' => ['channel.view', 'media.edit'],
     ];

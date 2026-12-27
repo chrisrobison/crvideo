@@ -27,6 +27,11 @@ $env = [
     'CRVIDEO_MAIL_DRIVER' => 'log',
     'PHP_CLI_SERVER_WORKERS' => '8',
     'PATH' => (string) getenv('PATH'),
+    'CRVIDEO_SQUARE_ACCESS_TOKEN' => 'test-token',
+    'CRVIDEO_SQUARE_LOCATION_ID' => 'LTEST',
+    'CRVIDEO_SQUARE_API_BASE' => 'http://127.0.0.1:' . ($port + 1),
+    'CRVIDEO_SQUARE_WEBHOOK_SIGNATURE_KEY' => 'test-signature-key',
+    'FAKE_SQUARE_STATE' => "$tmp/square.json",
 ];
 foreach ($env as $k => $v) {
     putenv("$k=$v");
@@ -51,6 +56,16 @@ $server = proc_open(
     $repo,
     $env,
 );
+$square = proc_open(
+    [PHP_BINARY, '-S', '127.0.0.1:' . ($port + 1), 'server/app/tests/fake-square.php'],
+    [1 => ['file', "$tmp/square.log", 'w'], 2 => ['file', "$tmp/square.log", 'a']],
+    $squarePipes,
+    $repo,
+    $env,
+);
+register_shutdown_function(static function () use (&$square): void {
+    proc_terminate($square);
+});
 register_shutdown_function(static function () use (&$server, $tmp): void {
     // Stop the whole worker group, not only the parent.
     $pid = proc_get_status($server)['pid'] ?? null;
@@ -632,6 +647,130 @@ $tests['branding and logos are validated, and deleting a channel is owner-only']
     expect(200, studio($a, 'delete_channel', ['channel_id' => $a['channel'], 'confirm_name' => 'Owl TV']), 'delete');
     expect(404, view(client(), $a['share'], 'channels/c/schedule.json'), 'gone');
     check(count(glob(Orgs::workspace($a['org']) . '/trash/*') ?: []) === 1, 'files kept aside');
+};
+
+function square_state(?callable $change = null): array
+{
+    $file = getenv('FAKE_SQUARE_STATE');
+    $s = json_decode((string) file_get_contents($file), true);
+    if ($change !== null) {
+        $change($s);
+        file_put_contents($file, json_encode($s));
+    }
+    return $s;
+}
+
+/** Posts a signed (or deliberately mis-signed) webhook. */
+function webhook(string $eventId, string $type, array $object, ?string $signature = null): array
+{
+    $event = ['event_id' => $eventId, 'type' => $type, 'data' => ['object' => $object]];
+    $url = getenv('CRVIDEO_BASE_URL') . '/api/square-webhook.php';
+    $signature ??= base64_encode(hash_hmac('sha256', $url . json_encode($event), 'test-signature-key', true));
+    return client()->request('POST', '/api/square-webhook.php', $event, ["x-square-hmacsha256-signature: $signature"]);
+}
+
+function billing(array $b, string $action, array $data = []): array
+{
+    return $b['c']->post('/api/billing.php', ['action' => $action] + $data + ['org_id' => $b['org']]);
+}
+
+/** Simulates the buyer paying a checkout on Square. */
+function pay_checkout(string $orderId, string $customer, string $sub, ?string $invoiceStatus = 'PAID'): void
+{
+    square_state(static function (array &$s) use ($orderId, $customer, $sub, $invoiceStatus): void {
+        $s['orders'][$orderId]['tenders'] = [['payment_id' => "PAY$sub"]];
+        $s['payments']["PAY$sub"] = ['customer_id' => $customer, 'order_id' => $orderId];
+        $s['subscriptions'][$sub] = ['id' => $sub, 'customer_id' => $customer, 'status' => 'ACTIVE', 'plan_variation_id' => $s['orders'][$orderId]['variation'],
+            'created_at' => gmdate('c'), 'charged_through_date' => gmdate('Y-m-d', time() + 30 * 86400), 'invoice_ids' => ["INV$sub"]];
+        $s['invoices']["INV$sub"] = ['status' => $invoiceStatus, 'payment_requests' => [['due_date' => gmdate('Y-m-d', time() - 86400)]]];
+    });
+}
+
+function plan_of(array $b): string
+{
+    return Db::one('SELECT plan FROM organizations WHERE public_id = ?', [$b['org']])['plan'];
+}
+
+$tests['square: checkout, signed webhooks, duplicates, upgrade and cancel drive entitlements'] = static function (): void {
+    file_put_contents(getenv('FAKE_SQUARE_STATE'), json_encode(['n' => 0, 'orders' => [], 'subscriptions' => [], 'invoices' => [], 'payments' => []]));
+    Billing::setupCatalog();
+    check(Billing::setupCatalog() === [], 'setup repeats safely');
+    $a = broadcaster();
+    $other = broadcaster();
+    expect(404, billing($other, 'checkout', ['org_id' => $a['org'], 'plan' => 'independent']), 'not your organization');
+    expect(400, billing($a, 'checkout', ['plan' => 'personal']), 'free plan has no checkout');
+    $url = expect(200, billing($a, 'checkout', ['plan' => 'independent']), 'checkout')['url'];
+    $order = basename($url);
+    check(plan_of($a) === 'personal', 'a checkout alone grants nothing');
+    pay_checkout($order, 'CUST1', 'SUB1');
+    $payment = ['payment' => ['order_id' => $order, 'customer_id' => 'CUST1']];
+    expect(401, webhook('e1', 'payment.updated', $payment, 'forged'), 'bad signature');
+    check(plan_of($a) === 'personal', 'forged event changes nothing');
+    check(expect(200, webhook('e1', 'payment.updated', $payment), 'event')['result'] === 'processed', 'processed');
+    check(plan_of($a) === 'independent', plan_of($a));
+    $audits = Db::one("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'billing.plan'")['n'];
+    check(expect(200, webhook('e1', 'payment.updated', $payment), 'replay')['result'] === 'duplicate', 'duplicate ignored');
+    check(Db::one("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'billing.plan'")['n'] === $audits, 'no second change');
+    expect(409, billing($a, 'checkout', ['plan' => 'network']), 'already subscribed');
+
+    expect(200, billing($a, 'change_plan', ['plan' => 'professional']), 'upgrade');
+    check(plan_of($a) === 'professional', plan_of($a));
+    expect(200, billing($a, 'cancel'), 'cancel');
+    check(plan_of($a) === 'professional', 'paid-through access remains');
+    square_state(static function (array &$s): void {
+        $s['subscriptions']['SUB1']['status'] = 'CANCELED';
+        $s['subscriptions']['SUB1']['charged_through_date'] = gmdate('Y-m-d', time() - 86400);
+    });
+    expect(200, webhook('e2', 'subscription.updated', ['subscription' => ['id' => 'SUB1', 'customer_id' => 'CUST1']]), 'ended');
+    check(plan_of($a) === 'personal', plan_of($a));
+
+    // The same payer buying for a second organization does not move the first one's subscription.
+    $url = expect(200, billing($other, 'checkout', ['plan' => 'independent']), 'second org')['url'];
+    pay_checkout(basename($url), 'CUST1', 'SUB2');
+    expect(200, billing($other, 'refresh'), 'refresh');
+    check(plan_of($other) === 'independent' && plan_of($a) === 'personal', plan_of($other) . '/' . plan_of($a));
+};
+
+$tests['square: a subscription is found by the owner email when the order names no payer'] = static function (): void {
+    file_put_contents(getenv('FAKE_SQUARE_STATE'), json_encode(['n' => 200, 'orders' => [], 'subscriptions' => [], 'invoices' => [], 'payments' => []]));
+    $a = broadcaster();
+    $order = basename(expect(200, billing($a, 'checkout', ['plan' => 'independent']), 'checkout')['url']);
+    $email = Db::one('SELECT u.email FROM users u JOIN memberships m ON m.user_id = u.id JOIN organizations o ON o.id = m.org_id WHERE o.public_id = ?', [$a['org']])['email'];
+    expect(200, billing($a, 'refresh'), 'unpaid');
+    check(plan_of($a) === 'personal', 'nothing yet');
+    pay_checkout($order, 'CUSTMAIL', 'SUBMAIL');
+    square_state(static function (array &$s) use ($order, $email): void {
+        $s['orders'][$order]['tenders'] = [];
+        $s['customers'] = [['id' => 'CUSTMAIL', 'email_address' => $email]];
+    });
+    expect(200, billing($a, 'refresh'), 'refresh');
+    check(plan_of($a) === 'independent', plan_of($a));
+};
+
+$tests['square: a failed payment has a grace period, deletes nothing, and overrides are audited'] = static function (): void {
+    file_put_contents(getenv('FAKE_SQUARE_STATE'), json_encode(['n' => 100, 'orders' => [], 'subscriptions' => [], 'invoices' => [], 'payments' => []]));
+    $a = broadcaster();
+    $order = basename(expect(200, billing($a, 'checkout', ['plan' => 'professional']), 'checkout')['url']);
+    pay_checkout($order, 'CUST9', 'SUB9', 'UNPAID');
+    expect(200, billing($a, 'refresh'), 'refresh');
+    check(plan_of($a) === 'professional', 'grace keeps the plan');
+    foreach (['One', 'Two'] as $name) {
+        expect(200, $a['c']->post('/api/studio.php', ['action' => 'create_channel', 'org_id' => $a['org'], 'name' => $name]), $name);
+    }
+    check(expect(200, $a['c']->get("/api/billing.php?action=status&org_id={$a['org']}"), 'status')['past_due_until'] > time(), 'warns');
+    Db::run('UPDATE org_billing SET past_due_since = ? WHERE subscription_id = ?', [time() - 30 * 86400, 'SUB9']);
+    Billing::reconcile();
+    check(plan_of($a) === 'personal', 'grace expired');
+    check(Db::one('SELECT COUNT(*) AS n FROM channels c JOIN organizations o ON o.id = c.org_id WHERE o.public_id = ?', [$a['org']])['n'] === 2, 'nothing deleted');
+    expect(403, $a['c']->post('/api/studio.php', ['action' => 'create_channel', 'org_id' => $a['org'], 'name' => 'Three']), 'over the free limit');
+
+    $orgId = (int) Db::one('SELECT id FROM organizations WHERE public_id = ?', [$a['org']])['id'];
+    Billing::override($orgId, 'network', time() + 3600, 'founding broadcaster');
+    check(plan_of($a) === 'network', 'complimentary access');
+    check(Db::one("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'billing.override' AND org_id = ?", [$orgId])['n'] === 1, 'audited');
+    Db::run('UPDATE org_billing SET override_until = ? WHERE org_id = ?', [time() - 1, $orgId]);
+    Billing::reconcile();
+    check(plan_of($a) === 'personal', 'override expired');
 };
 
 $filter = $argv[1] ?? '';

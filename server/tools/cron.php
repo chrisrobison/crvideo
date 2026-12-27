@@ -7,7 +7,10 @@ if (PHP_SAPI !== 'cli') {
 }
 require __DIR__ . '/../app/bootstrap.php';
 
-$jobs = ['scheduled publishes' => static fn (): int => Studio::runDuePublishes()];
+$jobs = [
+    'scheduled publishes' => static fn (): int => Studio::runDuePublishes(),
+    'billing reconciliation' => static fn (): int => Billing::reconcile(),
+];
 $failed = false;
 foreach ($jobs as $name => $job) {
     try {
