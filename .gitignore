@@ -66,3 +66,6 @@ tools/kokoro-server/.venv/
 
 # Viewer Browse/Show projection cache (channels/finder.php) -- regenerated on demand.
 channels/finder/.cache/
+
+# Deployment configuration (database credentials) -- never committed.
+/server/config.local.php

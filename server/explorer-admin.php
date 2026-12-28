@@ -176,8 +176,8 @@ function explorer_episode_index(string $seriesDir = ADMIN_SERIES_DIR): array
     return $out;
 }
 
-if (PHP_SAPI !== 'cli') {
-    admin_require_auth();
+if (admin_is_entry_script(__FILE__)) {
+    $ctx = admin_require_auth(['series_index' => 'channel.view', 'series' => 'channel.view', 'episode_index' => 'channel.view']);
 
     try {
         if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
@@ -185,19 +185,18 @@ if (PHP_SAPI !== 'cli') {
         }
         $action = $_GET['action'] ?? null;
         if ($action === 'series_index') {
-            admin_json_response(200, ['ok' => true, 'series' => explorer_series_index()]);
+            admin_json_response(200, ['ok' => true, 'series' => explorer_series_index($ctx['series'])]);
         }
         if ($action === 'series') {
-            admin_json_response(200, ['ok' => true, 'series' => explorer_series_detail($_GET['id'] ?? null)]);
+            admin_json_response(200, ['ok' => true, 'series' => explorer_series_detail($_GET['id'] ?? null, $ctx['series'])]);
         }
         if ($action === 'episode_index') {
-            admin_json_response(200, ['ok' => true, 'episodes' => explorer_episode_index()]);
+            admin_json_response(200, ['ok' => true, 'episodes' => explorer_episode_index($ctx['series'])]);
         }
         admin_json_response(400, ['ok' => false, 'error' => 'Unknown action.']);
     } catch (ExplorerAdminError $e) {
         admin_json_response(400, ['ok' => false, 'error' => $e->getMessage()]);
     } catch (Throwable $e) {
-        // Never echo internal messages (they can contain filesystem paths).
-        admin_json_response(500, ['ok' => false, 'error' => 'Internal error.']);
+        admin_internal_error($e);
     }
 }

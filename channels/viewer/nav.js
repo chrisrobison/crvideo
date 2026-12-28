@@ -60,7 +60,7 @@ class CrViewerNav extends HTMLElement {
     const active = this.getAttribute("active");
     const saved = lastChannelId();
     const channels = saved ? `channel.html?ch=${encodeURIComponent(saved)}` : "channel.html";
-    const tabs = [["guide", "Guide", "index.html"], ["channels", "Channels", channels], ["browse", "Browse", "browse.html"]];
+    const tabs = [["guide", "Guide", "index.html"], ["channels", "Channels", channels], ["browse", "Browse", "browse.html"], ["lineup", "My lineup", "lineup.html"]];
     const base = new URL("../", import.meta.url).href;
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>
       <header>

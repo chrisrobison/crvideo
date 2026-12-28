@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Account · CURTV Studio</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#080b12;color:#eef2f8;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 16px 60px}
+a{color:#ffcc33}
+h1{font-size:24px}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;margin:18px 0 6px}
+section{background:#0f1420;border:1px solid #243049;border-radius:10px;padding:18px;margin:16px 0}
+label{display:block;margin:8px 0;color:#c3cbd9}
+input,select{display:block;box-sizing:border-box;width:100%;margin-top:3px;padding:9px;border-radius:6px;border:1px solid #243049;background:#121a29;color:inherit;font:inherit}
+input[type=checkbox]{display:inline;width:auto;margin-right:8px}
+button{font:inherit;font-weight:700;padding:8px 14px;border-radius:6px;border:0;background:#ffcc33;color:#14100a;cursor:pointer;margin:6px 6px 0 0}
+button.quiet{background:#1a2338;color:#eef2f8}
+:focus-visible{outline:2px solid #ffcc33;outline-offset:2px}
+#status{min-height:1.5em;color:#ffcc33}
+.muted{color:#8e9ab0}
+ul{padding-left:18px}
+code{word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+  <h1>C<span style="color:#ffcc33">UR</span>TV Studio</h1>
+  <p class="muted">Watching is free and needs no account. <a href="../channels/">Go to the guide</a>.</p>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="app"></div>
+</main>
+<script type="module" src="account.js"></script>
+</body>
+</html>

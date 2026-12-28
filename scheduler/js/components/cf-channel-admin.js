@@ -24,9 +24,7 @@
 // channels/publish/src/Recurrence.php -- so the Days chips are exclusive in
 // Weekly mode and all-on (disabled) in Daily mode.
 //
-// No access control: see docs/admin-ui.md. Anyone who can load this page
-// can change channel programming and announcer config and trigger a real
-// publish or a real `claude`+Kokoro generation run from here.
+// The endpoints behind this require a platform administrator (docs/accounts.md).
 
 import { baseComponentCSS, escapeHtml, toast, appMediaUrl } from "../utils.js";
 import { channelAdminApi, seriesAdminApi, announcerAdminApi } from "../admin-api.js";

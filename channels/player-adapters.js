@@ -19,6 +19,7 @@
 import "./continuity-card.js"; // side-effect: registers <cr-continuity-card>
 import "./bump-player.js"; // side-effect: registers <cr-bump>
 
+import { attachMedia } from "./media-engines.js";
 /**
  * Mounts/updates/hides a <cr-continuity-card> inside a container the caller
  * owns. Not a PlayerAdapter: a card is rendered, never played, paused or
@@ -287,8 +288,11 @@ export class Html5PlayerAdapter extends PlayerAdapter {
     if (this._onLoadedMetadata) this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
     this._onLoadedMetadata = () => this.seek(offsetSeconds);
     this.video.addEventListener("loadedmetadata", this._onLoadedMetadata, { once: true });
-    this.video.src = url;
-    this.video.load();
+    this._detach?.();
+    this._detach = attachMedia(this.video, url, (message) => {
+      this._setState("error");
+      this.onError({ fatal: false, message });
+    });
     this.play();
   }
 
@@ -332,6 +336,7 @@ export class Html5PlayerAdapter extends PlayerAdapter {
     this._suspended = true;
     if (this._onLoadedMetadata) this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
     this.video.pause();
+    this._detach?.();
     this.video.removeAttribute("src");
     this.video.load();
   }

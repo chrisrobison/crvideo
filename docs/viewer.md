@@ -35,7 +35,7 @@ scheduled", and sorts last.
   - **Only `status: "approved"` episodes that are not `rights.status: "restricted"`
     are exposed, and neither field is included in the response.** Editorial status
     and rights notes stay backstage. (The raw `series/*/series.json` files are still
-    plain static files on the server; see "No access control" in `docs/admin-ui.md`.)
+    plain static files on the server.)
   - Descriptions are cleaned (`FinderBuilder::cleanText`): URLs, hashtags and
     "Subscribe / Follow / Support us on Patreon" boilerplate paragraphs are
     dropped and the lead text is clipped at a word boundary.

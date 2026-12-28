@@ -156,7 +156,7 @@ final class ScheduleWriter
             // A directly-hosted (non-YouTube) episode's source.url is a playable media
             // file. YouTube's is a watch-page link, so it never populates media_url; the
             // player picks the YouTube adapter from the structured provider, not the URL.
-            $mediaUrl = ($provider !== null && $provider !== 'youtube' && is_string($source['url'] ?? null)) ? $source['url'] : null;
+            $mediaUrl = ($provider !== null && !in_array($provider, ['youtube', 'external'], true) && is_string($source['url'] ?? null)) ? $source['url'] : null;
 
             $relItem = [
                 'type' => 'video',

@@ -15,6 +15,7 @@
 // metadata and may reference external series.json files; see
 // catalog-resolver.js.
 
+import { applyLineup, savedLineup } from "./lineup.js";
 import { fetchJson, resolveCatalog } from "./catalog-resolver.js";
 import {
   Html5PlayerAdapter, YouTubePlayerAdapter, ContinuityRenderer, BumpRenderer,
@@ -23,7 +24,14 @@ import {
 import { FillerRenderer } from "./filler.js";
 
 export const CHANNEL_ID = /^[a-z0-9][a-z0-9-]*$/;
-const CHANNELS_URL = new URL("./", import.meta.url);
+// In a broadcaster's Studio (scheduler/?org=<id>) every read comes from that
+// organization's workspace, which view.php serves in the repo's own layout.
+const APP_CHANNELS_URL = new URL("./", import.meta.url);
+const studioOrg = typeof location !== "undefined" && location.pathname?.includes("/scheduler/")
+  ? new URLSearchParams(location.search).get("org") : null;
+export const CHANNELS_URL = /^[0-9a-f]{32}$/.test(studioOrg || "")
+  ? new URL(`../view.php/o-${studioOrg}/channels/`, import.meta.url)
+  : APP_CHANNELS_URL;
 
 export { fetchJson };
 
@@ -231,6 +239,7 @@ function mapScheduleItem(item, start, end, formatTitle = null) {
     videoId,
     mediaUrl: item.media_url || null,
     sourceUrl: item.source_url || (item.source && item.source.url) || null,
+    service: item.source?.service || null,
     start, end,
   };
 }
@@ -284,21 +293,97 @@ export function nextProgram(tl, t = now()) {
   return airings(tl, t, t + tl.cycle).find((a) => a.startsAt > t && a.playable) || null;
 }
 
+/** A non-repeating timeline from imported guide data ({programmes:[{start,stop,title,description}]}). */
+export function buildGuideTimeline(guide) {
+  const list = (guide?.programmes || []).filter((p) => p.stop > p.start);
+  if (!list.length) return null;
+  const anchor = list[0].start;
+  const entries = list.map((p) => ({
+    type: "video", id: null, title: p.title, description: p.description || null, playable: true,
+    start: p.start - anchor, end: p.stop - anchor,
+  }));
+  return { entries, cycle: entries[entries.length - 1].end + 10 * 365 * 86400, anchor };
+}
+
 // ---------- channels ----------
 
-export async function listChannels() {
+/** This site's own channels, ignoring the viewer's lineup. */
+export async function listHouseChannels() {
   const { channels } = await fetchJson(new URL("channels.php", CHANNELS_URL));
   return channels || [];
+}
+
+let defaultLineup = null;
+function regionalDefault() {
+  const region = /-([A-Z]{2})\b/.exec(globalThis.navigator?.language || "")?.[1] || "";
+  defaultLineup ??= fetchJson(new URL(`../api/catalog.php?action=default&region=${region}`, APP_CHANNELS_URL))
+    .then((r) => r.lineup?.channels || null)
+    .catch(() => null); // no accounts backend: show every channel
+  return defaultLineup;
+}
+
+async function sharedMeta(id) {
+  try {
+    const base = new URL(`../view.php/${id.slice(2)}/channels/c/`, APP_CHANNELS_URL);
+    return { id, ...(await fetchJson(new URL("meta.json", base))) };
+  } catch {
+    return null; // no longer available
+  }
+}
+
+/** The channels the guide and remote show: the viewer's lineup (see lineup.js). */
+export async function listChannels() {
+  const house = await listHouseChannels();
+  if (studioOrg) return house;
+  const mine = savedLineup();
+  return applyLineup(house, mine?.channels ?? await regionalDefault(), sharedMeta, mine !== null);
+}
+
+// Media taken down by CURTV also stops on this site's own channels.
+let blocklist = null;
+const loadBlocklist = () => (blocklist ??= fetchJson(new URL("../api/blocklist.php", APP_CHANNELS_URL))
+  .then((r) => new Set(r.keys || []))
+  .catch(() => new Set()));
+
+/** Mirrors Moderation::key() on the server. */
+export function mediaKey(item) {
+  if (item?.source?.provider === "youtube" && item.source.video_id) return `youtube:${item.source.video_id}`;
+  const url = item?.source?.url ?? item?.media_url;
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    return `url:${u.protocol}//${u.host}${u.pathname}${u.search}`;
+  } catch {
+    return `url:${url}`;
+  }
+}
+
+export function applyBlocklist(schedule, keys) {
+  if (!keys.size) return schedule;
+  return {
+    ...schedule,
+    blocks: (schedule.blocks || []).map((b) => ({
+      ...b,
+      items: (b.items || []).map((i) => (keys.has(mediaKey(i)) ? { type: "gap", start: i.start, duration: i.duration } : i)),
+    })),
+  };
 }
 
 /** Load one channel. Pass `meta` when it's already in hand (channels.php
  *  returns each channel's meta.json) to skip refetching it. */
 export async function loadChannel(id, meta = null) {
   if (!CHANNEL_ID.test(id || "")) throw new Error(`Bad channel id: ${id}`);
-  const base = new URL(`${id}/`, CHANNELS_URL);
+  // "t-<32 hex>" is a broadcaster-account channel, readable only through
+  // view.php (which decides who may see it); any other id is a folder here.
+  const shared = /^t-([0-9a-f]{32})$/.exec(id);
+  const base = new URL(shared ? `../view.php/${shared[1]}/channels/c/` : `${id}/`, CHANNELS_URL);
   meta ??= await fetchJson(new URL("meta.json", base));
-  const schedule = await fetchJson(new URL(meta.schedule || "schedule.json", base));
+  let schedule = await fetchJson(new URL(meta.schedule || "schedule.json", base));
+  // view.php already filters broadcaster channels.
+  if (!shared) schedule = applyBlocklist(schedule, await loadBlocklist());
   const anchor = meta.anchor ? Date.parse(meta.anchor) / 1000 : 0;
+  // An imported TV guide (XMLTV) describes what a live feed is showing.
+  const guide = meta.guide ? await fetchJson(new URL(meta.guide, base)).catch(() => null) : null;
   // Opt-in per channel: meta.json's "fixAllCapsTitles" runs titles through
   // fixShoutingTitle(), for imports whose source titles are inconsistently
   // all-caps.
@@ -324,9 +409,11 @@ export async function loadChannel(id, meta = null) {
     // and driven client-side; see player-adapters.js's "bump scheduling"
     // header. Lazily fetched.
     bumpScheduleUrl: new URL(meta.bumpSchedule || "bump-schedule.json", base).href,
+    // Where this channel's bump definitions live: a broadcaster channel has its own library.
+    bumpsUrl: new URL(shared ? "../../bumps/" : "../bumps/", shared ? base : CHANNELS_URL).href,
     timeline: buildTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
     // Guide-only projection (see buildEpgTimeline()); BroadcastPlayer never reads it.
-    epgTimeline: buildEpgTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
+    epgTimeline: buildGuideTimeline(guide) ?? buildEpgTimeline(schedule, Number.isFinite(anchor) ? anchor : 0, formatTitle),
   };
 }
 
@@ -367,7 +454,7 @@ const announcementManifests = new Map();
  *  https://host/media/... and gets a 404, so every card plays silently. Resolve such a
  *  path against the app root instead -- the directory above channels/, the same base
  *  the bump definitions use. Absolute http(s)/protocol-relative/relative URLs pass through. */
-export function resolveAnnouncementAudioUrl(audio, channelsUrl = CHANNELS_URL) {
+export function resolveAnnouncementAudioUrl(audio, channelsUrl = APP_CHANNELS_URL) {
   if (typeof audio !== "string" || !audio.startsWith("/") || audio.startsWith("//")) return audio;
   return new URL(audio.slice(1), new URL("../", channelsUrl)).href;
 }
@@ -411,18 +498,19 @@ const bumpDefinitions = new Map();
 /** One bump's definition (global bumps/<id>.json, see bumps/README.md),
  *  cached by id. Resolves to `null` -- never throws -- for an unknown or
  *  malformed id; that rule's window is then skipped. */
-export function loadBumpDefinition(id) {
-  if (!bumpDefinitions.has(id)) {
-    bumpDefinitions.set(id, fetchJson(new URL(`../bumps/${id}.json`, CHANNELS_URL)).catch(() => null));
+export function loadBumpDefinition(id, bumpsUrl = new URL("../bumps/", CHANNELS_URL).href) {
+  const url = new URL(`${id}.json`, bumpsUrl).href;
+  if (!bumpDefinitions.has(url)) {
+    bumpDefinitions.set(url, fetchJson(url).catch(() => null));
   }
-  return bumpDefinitions.get(id);
+  return bumpDefinitions.get(url);
 }
 
 /** Resolves the bumpIds referenced by `rules` into `{[id]: definition}`;
  *  ids that fail to resolve are omitted. */
-export async function loadBumpDefinitionsFor(rules) {
+export async function loadBumpDefinitionsFor(rules, bumpsUrl) {
   const ids = [...new Set((rules || []).map((r) => r?.bumpId).filter(Boolean))];
-  const defs = await Promise.all(ids.map((id) => loadBumpDefinition(id)));
+  const defs = await Promise.all(ids.map((id) => loadBumpDefinition(id, bumpsUrl)));
   const out = {};
   ids.forEach((id, i) => { if (defs[i]) out[id] = defs[i]; });
   return out;
@@ -628,7 +716,8 @@ export class BroadcastPlayer {
       return;
     }
     if (this.state !== "blocked" && this.state !== "loading") {
-      if (Date.now() - this.lastDriftCheck >= DRIFT_CHECK_MS) {
+      // A live stream has no timeline to hold it to.
+      if (this.airing.provider !== "live" && Date.now() - this.lastDriftCheck >= DRIFT_CHECK_MS) {
         this.lastDriftCheck = Date.now();
         const target = computeDriftCorrection(
           this.activeAdapter?.getCurrentTime(), now() - this.airing.startsAt, DRIFT_TOLERANCE, this.activeAdapter?.getDuration(),
@@ -673,7 +762,7 @@ export class BroadcastPlayer {
       this.video.hidden = this.activeProvider !== "html5";
       if (this.youtubeContainer) this.youtubeContainer.hidden = this.activeProvider !== "youtube";
       this.activeAdapter.play();
-      this.activeAdapter.seek(Math.max(0, now() - (this.airing?.startsAt ?? now())));
+      if (this.airing?.provider !== "live") this.activeAdapter.seek(Math.max(0, now() - (this.airing?.startsAt ?? now())));
       this.lastDriftCheck = 0; // re-check drift on the next tick
     } else {
       this.airing = null;
@@ -714,15 +803,17 @@ export class BroadcastPlayer {
     }
     this.continuityRenderer?.hide();
 
-    const adapter = airing.playable ? (airing.provider === "youtube" ? this.adapters.youtube : this.adapters.html5) : null;
+    // "external" titles are recommendations: nothing plays here, the slate links out.
+    const adapter = !airing.playable || airing.provider === "external" ? null
+      : airing.provider === "youtube" ? this.adapters.youtube : this.adapters.html5;
     // Pause, never destroy: the YouTube iframe is reused via loadVideoById() for the next YouTube program.
     if (this.activeAdapter && this.activeAdapter !== adapter) this.activeAdapter.pause();
 
     if (adapter) {
-      this.activeProvider = airing.provider;
+      this.activeProvider = airing.provider === "youtube" ? "youtube" : "html5"; // which surface is showing
       this.activeAdapter = adapter;
-      this.video.hidden = airing.provider !== "html5";
-      if (this.youtubeContainer) this.youtubeContainer.hidden = airing.provider !== "youtube";
+      this.video.hidden = this.activeProvider !== "html5";
+      if (this.youtubeContainer) this.youtubeContainer.hidden = this.activeProvider !== "youtube";
       this.activeAdapter.setMuted(this.muted);
       this.load();
     } else {
@@ -750,7 +841,7 @@ export class BroadcastPlayer {
   load() {
     this.setState("loading");
     this.lastDriftCheck = Date.now();
-    const offset = now() - this.airing.startsAt;
+    const offset = this.airing.provider === "live" ? 0 : now() - this.airing.startsAt;
     const source = this.activeProvider === "youtube" ? this.airing.videoId : this.airing.mediaUrl;
     this.activeAdapter.load(source, Math.max(0, offset));
   }

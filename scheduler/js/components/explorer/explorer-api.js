@@ -4,10 +4,9 @@
 // a retry is possible, and returns plain data the pure model can index.
 
 import { channelAdminApi, bumpAdminApi, explorerAdminApi } from "../../admin-api.js";
-import { fetchJson, loadAnnouncements, loadBumpSchedule, loadTheme } from "../../../../channels/broadcast.js";
+import { CHANNELS_URL, fetchJson, loadAnnouncements, loadBumpSchedule, loadTheme } from "../../../../channels/broadcast.js";
 import { buildScheduleView } from "./explorer-model.js";
 
-const CHANNELS_URL = new URL("../../../../channels/", import.meta.url);
 export const REPO_ROOT = new URL("../../../../", import.meta.url);
 
 /** A repo-relative media path ("media/..." | "channels/...") -> absolute URL, or null if not an approved location. */

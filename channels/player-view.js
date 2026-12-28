@@ -46,6 +46,7 @@
 // player.program.changed, player.bump.started / player.bump.ended. Nothing
 // per-frame (video time, <cr-bump>'s bump-time) is published.
 
+import { meter } from "./analytics.js";
 import {
   CHANNEL_ID, listChannels, loadChannel, loadCatalog, loadTheme, loadAnnouncements, loadBumpSchedule, loadBumpDefinitionsFor,
   airings, nextProgram, now, clock, minutesLeft, BroadcastPlayer,
@@ -83,6 +84,8 @@ video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: con
 .fillerHost:not([hidden]) ~ .slate .upnext .when { font-size: clamp(13px,2.6vh,24px); }
 .fillerHost:not([hidden]) ~ .slate .coming ol { font-size: clamp(12px,2.6vh,22px); row-gap: clamp(4px,1.4vh,12px); margin-top: 6px; }
 .fillerHost:not([hidden]) ~ .slate .coming .t { -webkit-line-clamp: 1; }
+.slate .external { margin-top: 14px; }
+.slate .external a { color: var(--accent); font-weight: 700; pointer-events: auto; }
 .slate .label { color: var(--accent); font-weight: 800; letter-spacing: .14em; text-transform: uppercase; font-size: clamp(11px,1.4vw,18px); }
 .upnext .title { font-size: clamp(20px,4.8vw,76px); font-weight: 800; line-height: 1.05; margin: 8px 0 12px; text-wrap: balance; }
 .upnext .when { font-size: clamp(14px,2vw,28px); font-variant-numeric: tabular-nums; }
@@ -161,6 +164,7 @@ video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: con
       <div class="title"></div>
       <div class="when"></div>
       <div class="about"></div>
+      <div class="external" hidden><span class="externalTitle"></span> <a target="_blank" rel="noopener noreferrer"></a></div>
     </div>
     <div class="coming" hidden>
       <div class="label">Coming Up</div>
@@ -246,7 +250,13 @@ export class ChannelPlayer extends HTMLElementBase {
     this.player.start();
     this._wake();
     if (!this._everySecond) {
-      this._everySecond = setInterval(() => { this._renderInfo(); this._publishPlayerState(); }, 1000);
+      this._meter ??= meter();
+      this._everySecond = setInterval(() => {
+        this._renderInfo();
+        this._publishPlayerState();
+        // Guide previews are not counted as viewing.
+        if (!this.compact) this._meter(this._channel?.id ?? null, this.player.state, this.player.airing?.title ?? null);
+      }, 1000);
     }
     if (!this.compact) document.addEventListener("keydown", this._boundKeydown);
   }
@@ -306,7 +316,7 @@ export class ChannelPlayer extends HTMLElementBase {
     loadBumpSchedule(next).then(async (schedule) => {
       if (this._channel !== next) return;
       const rules = schedule.enabled ? schedule.rules : [];
-      const bumpDefinitions = await loadBumpDefinitionsFor(rules);
+      const bumpDefinitions = await loadBumpDefinitionsFor(rules, next.bumpsUrl);
       if (this._channel !== next) return;
       this._bumpSchedule = rules;
       this._bumpDefinitions = bumpDefinitions;
@@ -433,6 +443,16 @@ export class ChannelPlayer extends HTMLElementBase {
 
   _renderSlate(t) {
     const q = (sel) => this._root.querySelector(sel);
+    // A title that lives on a subscription service: say so and link out.
+    const current = this.player.airing;
+    const away = current?.provider === "external" && /^https:\/\//.test(current.sourceUrl || "") ? current : null;
+    q(".external").hidden = !away;
+    if (away) {
+      q(".externalTitle").textContent = `On now: ${away.title}. It does not play here.`;
+      const link = q(".external a");
+      link.href = away.sourceUrl;
+      link.textContent = `Watch on ${away.service || "the provider"} (subscription needed)`;
+    }
     const ch = this._channel;
     const [next, ...later] = airings(ch.timeline, t, t + 12 * 3600)
       .filter((a) => a.playable && a.startsAt > t)

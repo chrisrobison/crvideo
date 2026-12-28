@@ -1,0 +1,13 @@
+# Never serve secrets, local state or server internals (mirrors router.php).
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule (^|/)\.(?!well-known) - [R=404,L]
+  RewriteRule ^server/(app|config|db|tools|tests)(/|$) - [R=404,L]
+  RewriteRule (^|/)tests/ - [R=404,L]
+  RewriteRule \.(log|lock|sql|sh)$ - [R=404,L,NC]
+  RewriteRule \.local\.php$ - [R=404,L,NC]
+  RewriteCond %{REQUEST_URI} !schedule\.json\.bak$
+  RewriteRule \.bak$ - [R=404,L,NC]
+  RewriteRule ^server/(service-account\.json|publish-secret\.php)$ - [R=404,L,NC]
+</IfModule>
+AcceptPathInfo On

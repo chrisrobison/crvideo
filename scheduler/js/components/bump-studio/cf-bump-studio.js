@@ -4,8 +4,7 @@
 // hidden, so the selection, the unsaved draft, preview state and any
 // half-edited schedule survive tab switches.
 //
-// No access control: see docs/admin-ui.md. Anyone who can load this page
-// can create/edit/delete any bump and change what any channel schedules.
+// The endpoints behind this require a platform administrator (docs/accounts.md).
 
 import { escapeHtml, toast } from "../../utils.js";
 import { studioStore as store, WORKSPACES, changeOf } from "./bump-studio-store.js";

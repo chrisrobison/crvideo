@@ -25,7 +25,7 @@ it runs.
 - **Status:** working prototype. Source reviewed; no production deployment, audience or reliability data has been checked.
 - **Verified by running (PHP 8.2.35 CLI, Node v22.22.0, Linux):** all six test suites listed under [Testing](#testing) passed (see [Tests](#tests)), and the guide, channel page, finder and admin schedule view render from a local `php -S` server (see [Screenshots](#screenshots)).
 - **Not verified:** actual video playback (the browser was run with outside network access blocked, so YouTube, Internet Archive and Drive media could not load), network imports, the AI announcer with a real writer/TTS, and the README's statement that USTV "is still live". No deployment was checked.
-- **No access control on admin endpoints, by design.** `admin_require_auth()` in `server/lib/AdminSupport.php` is intentionally empty and `docs/admin-ui.md` documents that the admin endpoints have no login or API key. Do not expose `scheduler/` or `server/*-admin.php` to the internet; bind any local server to `127.0.0.1`.
+- **Admin endpoints require a platform administrator** (added after that review; see [`docs/accounts.md`](docs/accounts.md)).
 - **No license file** is present in the repository.
 
 ## Screenshots
@@ -68,6 +68,15 @@ php -S 127.0.0.1:8844     # PHP 8.2.35 CLI
 
 Then `http://127.0.0.1:8844/channels/`, `/channels/channel.html?ch=science`, `/channels/browse.html` and `/scheduler/` loaded and rendered. The `php -S localhost:8080` form in [Quick start](#quick-start) below was not run (the port differs, nothing else), and live playback needs outside network access, which was not tested.
 
+## Broadcaster accounts
+
+Viewing stays free and anonymous. With a database configured, CURTV also offers
+broadcaster accounts, review and a public catalog, Square billing, optional R2
+storage and analytics. Start with [`docs/deployment.md`](docs/deployment.md) and
+[`docs/onboarding.md`](docs/onboarding.md); status and unverified integrations
+are in [`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md). Platform tests:
+`php server/app/tests/run-tests.php` and `tests/e2e/run.sh`.
+
 ## Tests
 
 The commands in [Testing](#testing) below were run in a checkout of this repository with these results:
@@ -85,7 +94,7 @@ That is 510 PHP and 236 Node tests. These tests do not cover browser playback.
 
 ## Limitations
 
-- Admin/editorial endpoints (series, channel, announcer, explorer) have no authentication by explicit design; they must not be internet-exposed.
+- Accounts and broadcaster channels are an early foundation: no billing, managed hosting or review UI yet ([`DEVELOPMENT_PLAN.md`](DEVELOPMENT_PLAN.md)).
 - Synchronisation is clock-based, not server-coordinated: skew above 2 s is corrected from the HTTP `Date` header only (1 s resolution), and drift tolerance is 3 s.
 - Playback relies on third-party providers (YouTube embeds, Internet Archive, a Drive cache); content rights and availability are outside this repo's control.
 - The repo carries about 100 MB of media (background MP4s, music), 28 MB of series metadata and multi-MB generated schedule files, so a full clone is large (about 280 MB including history as measured for the catalog review).
@@ -113,8 +122,12 @@ That is 510 PHP and 236 Node tests. These tests do not cover browser playback.
 ## Quick start
 
 ```sh
-php -S localhost:8080
+php -S localhost:8080 router.php
 ```
+
+`router.php` keeps secrets and server internals from being served. Watching
+needs nothing else. Accounts, broadcaster channels and the admin UI also need
+MySQL: see [`docs/accounts.md`](docs/accounts.md).
 
 Then open:
 
@@ -276,10 +289,9 @@ approve individual announcements. `channels/announcer/README.md`.
   on top, additively -- switching tabs never unmounts anything.
   `scheduler/GOOGLE_DRIVE_SETUP.md` for the Drive OAuth setup.
 
-> **Before deploying any of this reachable from the internet:** the
-> SERIES/PROGRAMMING/announcer admin endpoints have **no login, no API key, no IP
-> restriction at all** -- a deliberate, explicit decision, not an
-> oversight. Read `docs/admin-ui.md` in full before exposing them.
+> The admin endpoints require a signed-in **platform administrator**
+> (`docs/accounts.md`). Before exposing a deployment, also install the deny
+> rules in `.htaccess` or `deploy/nginx.conf.sample` and check them.
 
 ## Determinism
 
@@ -302,7 +314,8 @@ publication" in `docs/series-and-channels.md`.
 | `docs/guide-update.md` | Why/how the guide renders one cell per *program*, not per video. |
 | `docs/bus-topics.md` | The LARC/PAN page bus: topic dictionary, naming/retained-state rules, request/reply, what stays a DOM event. |
 | `docs/viewer.md` | The viewer pages (Guide / Channels / Browse / Show): what each shows, where its data comes from, and why none of it is on-demand. |
-| `docs/admin-ui.md` | The SERIES/PROGRAMMING admin tabs and their (lack of) access control. |
+| `docs/accounts.md` | Accounts, organizations, visibility, deployment, backups. |
+| `docs/admin-ui.md` | The SERIES/PROGRAMMING admin tabs. |
 | `docs/science-packing-report.md` | A worked example of the Science channel's multi-episode packing. |
 | `channels/publish/README.md` | `publish.php` CLI reference and `programming.json`/`continuity.json` schema. |
 | `channels/announcer/README.md` | The AI continuity announcer: architecture, caching, CLI, setup. |
@@ -324,6 +337,7 @@ php channels/announcer/tests/run-tests.php # AI announcer: contexts, caching, jo
 php ia-import/tests/run-tests.php          # ia-import.php
 php youtube-import/tests/run-tests.php     # youtube-import.php
 php server/tests/run-tests.php             # admin endpoints
+php server/app/tests/run-tests.php         # accounts and tenancy (needs MySQL: docs/accounts.md)
 cd channels && node --test "tests/*.test.js"   # player/broadcast/EPG logic (Node's built-in test runner)
 ```
 

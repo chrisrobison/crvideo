@@ -1,0 +1,56 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CRVIDEO_TEST_DB_DSN: mysql:host=127.0.0.1;dbname=curtv_test
+      CRVIDEO_TEST_DB_USER: curtv
+      CRVIDEO_TEST_DB_PASSWORD: curtv-ci-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_mysql, curl, mbstring
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Database and tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+          sudo systemctl start mysql
+          mysql -uroot -proot -e "CREATE DATABASE curtv_test; CREATE USER 'curtv'@'%' IDENTIFIED BY 'curtv-ci-only'; CREATE USER 'curtv'@'localhost' IDENTIFIED BY 'curtv-ci-only'; GRANT ALL ON curtv_test.* TO 'curtv'@'%'; GRANT ALL ON curtv_test.* TO 'curtv'@'localhost';"
+      - name: Cache MinIO (local S3 test double)
+        id: minio
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/minio
+          key: minio-7aac2a2c5b7c
+      - if: steps.minio.outputs.cache-hit != 'true'
+        run: go install github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c
+      - name: Platform tests
+        run: CRVIDEO_TEST_MINIO="$HOME/go/bin/minio" php server/app/tests/run-tests.php
+      - name: Existing suites
+        run: |
+          for suite in channels/publish channels/announcer server ia-import youtube-import; do
+            php "$suite/tests/run-tests.php"
+          done
+          cd channels && node --test "tests/*.test.js"
+      - name: Browser smoke test
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/pw" playwright@1
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" tests/e2e/run.sh

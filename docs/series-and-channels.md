@@ -543,8 +543,7 @@ in-progress example in this repo:
    - **4a.** That same admin UI can also trigger step 3's import (or a
      `--refresh` of an existing series) directly from the browser,
      including a dry-run preview first -- see `docs/admin-ui.md`,
-     **and read its "No access control" section before deploying it
-     anywhere reachable.**
+     (it needs a platform administrator: `docs/accounts.md`).
 
 5. **Add `channels/science/programming.json`** declaring which series
    airs when (daily/weekly/monthly), referencing the now-approved
