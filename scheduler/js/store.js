@@ -10,7 +10,7 @@ import {
   unionCoverage, countOverlaps, toast, fmtHMS, secToClock,
 } from "./utils.js";
 import * as drive from "./drive.js";
-import { publish, publishState } from "../../js/bus.js";
+import { TOPICS, publish, publishState, subscribe } from "../../js/bus.js";
 import { schedulerNotifications, schedulerInitialState } from "./store-notify.js";
 
 const STORAGE_KEY = "channelflow:v1";
@@ -157,7 +157,15 @@ class Store {
     for (const n of schedulerInitialState(this)) publishState(n.topic, n.data);
     this._probeDurations();
     this._tick = this._tick.bind(this);
-    setInterval(this._tick, 1000);
+    this._tickTimer = 0;
+    subscribe(TOPICS.APP_VIEW_STATE, ({ data }) => {
+      if (data?.view === "legacy-schedule") {
+        if (!this._tickTimer) this._tickTimer = setInterval(this._tick, 1000);
+      } else if (this._tickTimer) {
+        clearInterval(this._tickTimer);
+        this._tickTimer = 0;
+      }
+    }, { retained: true });
 
     // A page reload keeps the OAuth token (sessionStorage) but not the fetched
     // file lists (media isn't persisted), so re-hydrate both Drive folders if
@@ -426,7 +434,7 @@ class Store {
           type: drive.driveTypeFor(f.mimeType),
           duration: f.videoMediaMetadata ? Number(f.videoMediaMetadata.durationMillis) / 1000 : null,
           sizeBytes: f.size ? Number(f.size) : null,
-          url: drive.streamUrl(f.id),
+          url: null,
           thumbTone: drive.driveTypeFor(f.mimeType),
           thumbText: f.name.slice(0, 3).toUpperCase(),
           thumbUrl: null,
@@ -531,7 +539,7 @@ class Store {
           type: drive.driveTypeFor(f.mimeType),
           duration: f.videoMediaMetadata ? Number(f.videoMediaMetadata.durationMillis) / 1000 : null,
           sizeBytes: f.size ? Number(f.size) : null,
-          url: drive.streamUrl(f.id),
+          url: null,
           thumbTone: drive.driveTypeFor(f.mimeType),
           thumbText: f.name.slice(0, 3).toUpperCase(),
           thumbUrl: null,

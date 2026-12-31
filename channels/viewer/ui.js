@@ -44,6 +44,7 @@ export function channelMark(channel, cls = "channel-mark") {
   if (channel.logo) {
     const img = el("img");
     img.alt = "";
+    img.referrerPolicy = "no-referrer";
     img.src = channel.logo;
     img.addEventListener("error", () => { img.remove(); mark.textContent = monogram(channel.name); });
     mark.append(img);

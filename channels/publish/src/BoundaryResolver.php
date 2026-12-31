@@ -98,7 +98,7 @@ final class BoundaryResolver
                 continue;
             }
             $boundary = $g['boundary'];
-            $groupStart = $g['items'][0]['start'];
+            $groupStart = min($g['nominalStart'], $g['items'][0]['start']);
             $delay = 0;
 
             if ($prevEnd !== null && $groupStart < $prevEnd) {

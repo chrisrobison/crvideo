@@ -35,7 +35,7 @@ final class AnnouncerPipeline
     }
 
     /** @return list<array<string,mixed>> */
-    public function buildContexts(string $channelId, array $config): array
+    public function buildContexts(string $channelId, array $config, ?int $now = null): array
     {
         $channelDir = "{$this->channelsRoot}/$channelId";
         $schedule = self::readJson("$channelDir/schedule.json");
@@ -45,11 +45,11 @@ final class AnnouncerPipeline
             return [];
         }
         $contexts = AnnouncementContextBuilder::buildAll($channelId, $schedule, $meta, $programming ?? [], $config, $this->seriesRoot);
-        return $this->filterEligible($contexts, $config);
+        return $this->filterEligible($contexts, $config, $now);
     }
 
     /** @return array{enabled:bool, enqueued:int, reused:int, contexts:int, error?:string} */
-    public function enqueueForSchedule(string $channelId): array
+    public function enqueueForSchedule(string $channelId, ?int $now = null): array
     {
         $config = $this->resolveConfig($channelId);
         if (empty($config['enabled'])) {
@@ -57,7 +57,7 @@ final class AnnouncerPipeline
         }
 
         $channelDir = "{$this->channelsRoot}/$channelId";
-        $contexts = $this->buildContexts($channelId, $config);
+        $contexts = $this->buildContexts($channelId, $config, $now);
         if (!$contexts && !is_file("$channelDir/schedule.json")) {
             return ['enabled' => true, 'error' => 'missing schedule.json', 'enqueued' => 0, 'reused' => 0, 'contexts' => 0];
         }
@@ -75,8 +75,13 @@ final class AnnouncerPipeline
      *
      * @return array{enqueued:int, reused:int, contexts:int}
      */
-    public function enqueueContexts(string $channelId, array $contexts, array $config): array
-    {
+    public function enqueueContexts(
+        string $channelId,
+        array $contexts,
+        array $config,
+        bool $prune = true,
+        ?int $maxEnqueue = null,
+    ): array {
         $channelDir = "{$this->channelsRoot}/$channelId";
         $queue = new JobQueue($channelDir);
         $audioCache = new AudioCache($this->repoRoot, $config['mediaRoot'] ?? 'media/announcements');
@@ -102,15 +107,25 @@ final class AnnouncerPipeline
                 }
             }
 
+            if ($maxEnqueue !== null && $enqueued >= $maxEnqueue) {
+                continue;
+            }
+
+            // Include audio settings in the job key so voice/speed/TTS changes
+            // re-enqueue cleanly instead of being deduplicated against an old
+            // completed job with the same scriptHash.
+            $jobId = $this->jobIdFor($scriptHash, $config);
             $payload = ['channelId' => $channelId, 'context' => $context, 'config' => $config, 'scriptHash' => $scriptHash];
-            if ($queue->enqueue($scriptHash, $payload)) {
+            if ($queue->enqueue($jobId, $payload)) {
                 $enqueued++;
             } else {
                 $reused++;
             }
         }
 
-        AnnouncementManifestWriter::pruneExcept($channelDir, $validIds);
+        if ($prune) {
+            AnnouncementManifestWriter::pruneExcept($channelDir, $validIds);
+        }
 
         return ['enqueued' => $enqueued, 'reused' => $reused, 'contexts' => count($contexts)];
     }
@@ -240,34 +255,57 @@ final class AnnouncerPipeline
             return null; // not tied to any one transition
         }
         $items = $schedule['blocks'][0]['items'] ?? [];
-        foreach ($items as $it) {
-            if (is_array($it) && ($it['id'] ?? null) === $context['transitionId']) {
-                $currentNext = $it['program_id'] ?? null;
-                $expectedNext = $context['toProgramId'] ?? null;
-                if ($expectedNext !== null && $currentNext !== null && $currentNext !== $expectedNext) {
+        for ($i = 0, $n = count($items); $i < $n; $i++) {
+            $it = $items[$i];
+            if (!is_array($it) || ($it['id'] ?? null) !== $context['transitionId']) {
+                continue;
+            }
+            $currentCardProgram = $it['program_id'] ?? null;
+            $expectedNext = $context['toProgramId'] ?? null;
+            if (array_key_exists('cardProgramId', $context)) {
+                if ($currentCardProgram !== $context['cardProgramId']) {
+                    return "transition {$context['transitionId']} now belongs to a different program";
+                }
+            } elseif ($expectedNext !== null && $currentCardProgram !== null && $currentCardProgram !== $expectedNext) {
+                return "transition {$context['transitionId']} now leads to a different program";
+            }
+
+            $nextVideo = null;
+            for ($j = $i + 1; $j < $n; $j++) {
+                if (is_array($items[$j]) && ($items[$j]['type'] ?? null) === 'video') {
+                    $nextVideo = $items[$j];
+                    break;
+                }
+            }
+            if ($nextVideo !== null) {
+                $expectedEp = $context['toEpisodeId'] ?? null;
+                if ($expectedEp !== null && ($nextVideo['id'] ?? null) !== $expectedEp) {
+                    return "transition {$context['transitionId']} now leads to a different episode";
+                }
+                if ($expectedNext !== null && isset($nextVideo['program_id']) && $nextVideo['program_id'] !== $expectedNext) {
                     return "transition {$context['transitionId']} now leads to a different program";
                 }
-                return null; // found, and either consistent or we have nothing to compare
             }
+            return null;
         }
         return "transition {$context['transitionId']} no longer exists in the current schedule";
     }
 
     /** @return list<array<string,mixed>> */
-    private function filterEligible(array $contexts, array $config): array
+    private function filterEligible(array $contexts, array $config, ?int $now = null): array
     {
         $suppressMode = $config['consecutiveSameSeries'] ?? 'short';
         $lookaheadHours = is_numeric($config['lookaheadHours'] ?? null) ? (float) $config['lookaheadHours'] : 36.0;
-        $now = time();
+        $now = $now ?? time();
         $cutoff = $now + (int) ($lookaheadHours * 3600);
 
-        $filtered = array_values(array_filter($contexts, static function (array $c) use ($suppressMode, $cutoff): bool {
+        $filtered = array_values(array_filter($contexts, static function (array $c) use ($suppressMode, $now, $cutoff): bool {
             if (($c['type'] ?? null) === 'coming_up_next' && !empty($c['isConsecutiveSameSeries']) && $suppressMode === 'suppress') {
                 return false;
             }
             $startsAt = $c['scheduledStartTime'] ?? null;
-            if ($startsAt !== null && $startsAt > $cutoff) {
-                return false; // outside the lookahead window -- generate it on a later run, closer to air
+            if ($startsAt !== null && ($startsAt < $now || $startsAt > $cutoff)) {
+                return false; // already past or outside the lookahead window
             }
             return true;
         }));
@@ -292,6 +330,13 @@ final class AnnouncerPipeline
     public function scriptHashFor(string $channelId, array $context, array $config): string
     {
         return ContentHash::scriptHash($this->scriptHashInputs($channelId, $context, $config));
+    }
+
+    /** Job-queue dedup key combining the script hash with audio config inputs
+     *  so changing voice/speed/TTS settings enqueues a new job cleanly. */
+    public function jobIdFor(string $scriptHash, array $config): string
+    {
+        return ContentHash::audioHash(['scriptHash' => $scriptHash] + $this->audioHashInputs('', $config));
     }
 
     /** @return array<string,mixed> */

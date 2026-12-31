@@ -138,21 +138,52 @@ async function loadBumps() {
   return (await res.json()).bumps || [];
 }
 
+function isSafeCssColor(c) {
+  const s = String(c || "").trim();
+  return /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)
+    || /^(?:rgb|hsl)a?\(\s*[\d.%\s,/+-]+\)$/i.test(s)
+    || /^[a-z]{3,20}$/i.test(s);
+}
+
 function renderDetails(b) {
   $("name").textContent = b.name;
   $("desc").textContent = b.description || "";
   const bg = b.background || {};
-  const rows = [];
-  const add = (k, v) => rows.push([k, v]);
+  const dl = $("details");
+  dl.replaceChildren();
+  const add = (k, valueNodeOrText) => {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    if (valueNodeOrText instanceof Node) dd.append(valueNodeOrText);
+    else dd.textContent = String(valueNodeOrText ?? "");
+    dl.append(dt, dd);
+  };
   add("ID", b.id);
-  add("Background", bg.type === "color" ? `<span class="swatch" style="background:${esc(bg.color)}"></span>${esc(bg.color)}` : `${esc(bg.type)} · ${esc(bg.url || "")}`);
-  add("Audio", (b.audio || []).length ? b.audio.map((a) => `${esc(a.source)} · ${esc(a.url)} (${Math.round((a.volume ?? 0) * 100)}%)`).join("<br>") : "none");
-  add("Announcement", b.announcement ? `${esc(b.announcement.url)}${b.announcement.start ? ` @ ${b.announcement.start}s` : ""}` : "none");
-  add("Up next", `${b.upcoming?.count ?? 0} shows · “${esc(b.upcoming?.label || "")}”`);
+  if (bg.type === "color") {
+    const frag = document.createDocumentFragment();
+    const swatch = document.createElement("span");
+    swatch.className = "swatch";
+    if (isSafeCssColor(bg.color)) swatch.style.background = String(bg.color).trim();
+    frag.append(swatch, String(bg.color || ""));
+    add("Background", frag);
+  } else {
+    add("Background", `${bg.type || ""} · ${bg.url || ""}`);
+  }
+  if ((b.audio || []).length) {
+    const frag = document.createDocumentFragment();
+    b.audio.forEach((a, i) => {
+      if (i > 0) frag.append(document.createElement("br"));
+      frag.append(`${a.source || ""} · ${a.url || ""} (${Math.round((a.volume ?? 0) * 100)}%)`);
+    });
+    add("Audio", frag);
+  } else {
+    add("Audio", "none");
+  }
+  add("Announcement", b.announcement ? `${b.announcement.url || ""}${b.announcement.start ? ` @ ${b.announcement.start}s` : ""}` : "none");
+  add("Up next", `${b.upcoming?.count ?? 0} shows · “${b.upcoming?.label || ""}”`);
   add("Duration", b.duration ? `${b.duration}s` : "not set (previews at 15s)");
-  $("details").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
 }
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 function upcomingRows() {
   if (channelData) return channelData.upcoming;
@@ -184,8 +215,12 @@ function step(dir) {
 
 // ---------- transport ----------
 
-function start() { userStarted = true; player.play({ muted }); }
-function toggle() { player.playing ? player.pause() : start(); }
+function start(offset = 0) { userStarted = true; player.play({ muted, offset }); }
+function toggle() {
+  if (player.playing) { player.pause(); return; }
+  const offset = player.currentTime >= player.duration ? 0 : player.currentTime;
+  start(offset);
+}
 
 function showTime(t) {
   const d = player.duration || 1;
@@ -282,7 +317,7 @@ player.endBehavior = "stop";
 try {
   bumps = await loadBumps();
   if (!bumps.length) throw new Error("No bumps found in bumps/.");
-  $("bump").innerHTML = bumps.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("");
+  $("bump").replaceChildren(...bumps.map((b) => new Option(b.name, b.id)));
   select(params.get("bump"), { push: false });
 } catch (err) {
   status(`Couldn't load bumps: ${err.message}`, true);
@@ -292,7 +327,7 @@ try {
 try {
   broadcast ??= await import("../channels/broadcast.js");
   const channels = await broadcast.listChannels();
-  $("source").insertAdjacentHTML("beforeend", channels.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)}</option>`).join(""));
+  $("source").append(...channels.map((c) => new Option(c.name || c.id, c.id)));
   const want = params.get("channel");
   if (want && channels.some((c) => c.id === want)) { $("source").value = want; await selectSource(want); }
 } catch { /* sample programming only */ }

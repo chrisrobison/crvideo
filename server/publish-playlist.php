@@ -12,12 +12,15 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 // server/publish-secret.php) since this is a write-capable endpoint on a
 // publicly reachable domain with no login system in front of it.
 
+require_once __DIR__ . '/lib/JsonFile.php';
+
 const ROOT = __DIR__ . '/..';
 const PLAYLIST_PATH = ROOT . '/playlist.json';
-const BACKUP_PATH = ROOT . '/playlist.json.bak';
 const SECRET_PATH = __DIR__ . '/publish-secret.php';
 const LOG_PATH = __DIR__ . '/publish.log';
 const MAX_ENTRIES = 1000; // sanity ceiling, not a real-world limit (72 today)
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const DRIVE_FILE_ID_PATTERN = '/^[A-Za-z0-9_-]{10,128}$/';
 
 header('Content-Type: application/json');
 
@@ -41,14 +44,24 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 if (!is_file(SECRET_PATH)) {
     respond(500, ['ok' => false, 'error' => 'Server not configured: missing publish-secret.php.']);
 }
-$expectedToken = (string) require SECRET_PATH;
-$givenToken = $_SERVER['HTTP_X_PUBLISH_TOKEN'] ?? '';
-if ($expectedToken === '' || !hash_equals($expectedToken, $givenToken)) {
+$expectedToken = require SECRET_PATH;
+if (!is_string($expectedToken) || strlen($expectedToken) < 32) {
+    respond(500, ['ok' => false, 'error' => 'Server not configured: publish secret must be at least 32 characters.']);
+}
+$givenToken = (string) ($_SERVER['HTTP_X_PUBLISH_TOKEN'] ?? '');
+if (!hash_equals($expectedToken, $givenToken)) {
     log_line('REJECTED: bad or missing token');
     respond(403, ['ok' => false, 'error' => 'Invalid or missing publish token.']);
 }
 
-$raw = file_get_contents('php://input');
+$contentLength = $_SERVER['CONTENT_LENGTH'] ?? null;
+if ($contentLength !== null && (!ctype_digit((string) $contentLength) || (int) $contentLength > MAX_BODY_BYTES)) {
+    respond(413, ['ok' => false, 'error' => 'Request body too large (max 2 MB).']);
+}
+$raw = file_get_contents('php://input', false, null, 0, MAX_BODY_BYTES + 1);
+if ($raw === false || strlen($raw) > MAX_BODY_BYTES) {
+    respond(413, ['ok' => false, 'error' => 'Request body too large (max 2 MB).']);
+}
 $data = json_decode($raw, true);
 if (!is_array($data)) {
     respond(400, ['ok' => false, 'error' => 'Body is not valid JSON.']);
@@ -98,6 +111,9 @@ foreach ($entries as $i => $e) {
     if (!$hasDriveFileId && !$hasUrl) {
         respond(400, ['ok' => false, 'error' => "entries[$i] needs either driveFileId or url."]);
     }
+    if ($hasDriveFileId && preg_match(DRIVE_FILE_ID_PATTERN, $e['driveFileId']) !== 1) {
+        respond(400, ['ok' => false, 'error' => "entries[$i].driveFileId is invalid."]);
+    }
     if (isset($seenIds[$e['id']])) {
         respond(400, ['ok' => false, 'error' => "Duplicate entry id \"{$e['id']}\"."]);
     }
@@ -113,22 +129,10 @@ $out = [
     'entries' => array_values($entries),
 ];
 
-if (is_file(PLAYLIST_PATH)) {
-    @unlink(BACKUP_PATH); // replace a stale backup owned by the other user rather than fail to overwrite it
-    if (!copy(PLAYLIST_PATH, BACKUP_PATH)) {
-        respond(500, ['ok' => false, 'error' => 'Could not back up the existing playlist.json; aborting without writing.']);
-    }
-    @chmod(BACKUP_PATH, 0664); // keep it editable by the cdr-group side too, not just whoever wrote it
-}
-
-$tmpPath = PLAYLIST_PATH . '.tmp';
-if (file_put_contents($tmpPath, json_encode($out, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)) === false) {
-    respond(500, ['ok' => false, 'error' => 'Could not write temp file.']);
-}
-@chmod($tmpPath, 0664);
-if (!rename($tmpPath, PLAYLIST_PATH)) {
-    @unlink($tmpPath);
-    respond(500, ['ok' => false, 'error' => 'Could not replace playlist.json.']);
+try {
+    JsonFile::writeAtomic(PLAYLIST_PATH, $out, backup: true);
+} catch (Throwable $e) {
+    respond(500, ['ok' => false, 'error' => $e->getMessage()]);
 }
 
 log_line('Published ' . count($entries) . ' entries.');

@@ -19,9 +19,9 @@ export async function startClock() {
 /** Visible channels' meta.json records (number, name, description, logo...), in channel order. */
 export const loadChannelMetas = () => listChannels();
 
-/** Fully loads (schedule + timelines) the given channel metas; one that fails is skipped and logged. */
-export async function loadChannels(metas) {
-  const settled = await Promise.allSettled(metas.map((m) => loadChannel(m.id, m)));
+/** Loads (schedule/epg + timelines) the given channel metas; one that fails is skipped and logged. */
+export async function loadChannels(metas, { epgOnly = true } = {}) {
+  const settled = await Promise.allSettled(metas.map((m) => loadChannel(m.id, m, { epgOnly })));
   settled.forEach((r, i) => { if (r.status === "rejected") console.warn(`Channel ${metas[i].id}:`, r.reason); });
   return settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
 }

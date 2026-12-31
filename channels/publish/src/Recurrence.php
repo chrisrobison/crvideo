@@ -92,7 +92,7 @@ final class Recurrence
         $anchorIso = (int) $anchor->format('N'); // 1 (Monday) .. 7 (Sunday)
         $daysToFirst = ($targetIso - $anchorIso + 7) % 7; // 0..6: forward to the first matching weekday on/after the anchor date
         $reference = $anchor->modify(sprintf('%+d day', $daysToFirst))->setTime($h, $m, 0); // occurrence index 0
-        $occurrenceAt = static fn (int $n): DateTimeImmutable => $reference->modify(sprintf('%+d week', $n));
+        $occurrenceAt = static fn (int $n): DateTimeImmutable => $reference->modify(sprintf('%+d week', $n))->setTime($h, $m, 0);
         return self::scan($occurrenceAt, 7 * 86400, $windowStart, $windowEnd);
     }
 
@@ -211,6 +211,10 @@ final class Recurrence
     {
         if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $anchorDate)) {
             throw new InvalidArgumentException("rotation.anchor_date must be \"YYYY-MM-DD\", got: \"$anchorDate\"");
+        }
+        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $anchorDate);
+        if ($parsed === false || $parsed->format('Y-m-d') !== $anchorDate) {
+            throw new InvalidArgumentException("rotation.anchor_date is not a valid calendar date: \"$anchorDate\"");
         }
     }
 }

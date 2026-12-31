@@ -2,6 +2,7 @@
 // Explorer components. Presentation only: no data access, no state.
 
 import { baseComponentCSS, escapeHtml } from "../../utils.js";
+import { safeHttpUrl } from "../ui-kit.js";
 
 export const esc = escapeHtml;
 
@@ -74,14 +75,29 @@ export const icons = {
   forward: svg('<path d="M13 6l7 6-7 6V6zM4 6l7 6-7 6V6z"/>'),
 };
 
+const WIRED_FALLBACK_ROOTS = new WeakSet();
+
+/** Remove broken thumbnail/stage images via one capture-phase error listener (no inline onerror). */
+export function wireThumbFallbacks(root) {
+  if (!root || WIRED_FALLBACK_ROOTS.has(root)) return;
+  WIRED_FALLBACK_ROOTS.add(root);
+  root.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t?.tagName === "IMG" && t.closest?.(".thumb, .host, .stage, .poster")) {
+      t.remove();
+    }
+  }, true);
+}
+
 export function thumb(url, label, { cls = "" } = {}) {
   const initial = esc((label || "?").trim().charAt(0).toUpperCase() || "?");
-  if (!url) return `<span class="thumb ph ${cls}" aria-hidden="true">${initial}</span>`;
-  return `<span class="thumb ${cls}" aria-hidden="true"><img src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()"><b>${initial}</b></span>`;
+  const safe = safeHttpUrl(url);
+  if (!safe) return `<span class="thumb ph ${cls}" aria-hidden="true">${initial}</span>`;
+  return `<span class="thumb ${cls}" aria-hidden="true"><img src="${esc(safe)}" alt="" loading="lazy" referrerpolicy="no-referrer"><b>${initial}</b></span>`;
 }
 
 /** tone: good | warn | bad | info | muted. The label is always real, derived text. */
-export const pill = (label, tone = "muted", title = "") => `<span class="pill" data-tone="${tone}"${title ? ` title="${esc(title)}"` : ""}>${esc(label)}</span>`;
+export const pill = (label, tone = "muted", title = "") => `<span class="pill" data-tone="${esc(tone)}"${title ? ` title="${esc(title)}"` : ""}>${esc(label)}</span>`;
 
 export const EDITORIAL_TONE = { approved: "good", candidate: "warn", rejected: "bad", disabled: "muted" };
 export const RIGHTS_LABEL = {

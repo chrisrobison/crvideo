@@ -131,8 +131,8 @@ function channel_admin_validate_block(mixed $block, string $seriesDir = ADMIN_SE
         throw new ChannelAdminValidationError('Each block must be an object.');
     }
     $id = $block['id'] ?? null;
-    if (!is_string($id) || $id === '') {
-        throw new ChannelAdminValidationError('Each block needs a non-empty "id".');
+    if (!is_string($id) || preg_match('/^[a-z0-9][a-z0-9_-]{0,60}$/', $id) !== 1) {
+        throw new ChannelAdminValidationError('Each block needs a simple "id" (lowercase letters, digits, dashes, underscores; max 61 chars).');
     }
     if (($block['type'] ?? null) !== 'series') {
         throw new ChannelAdminValidationError("block \"$id\": \"type\" must be \"series\".");
@@ -285,7 +285,7 @@ function channel_admin_build_publish_argv(string $channelId, array $body): array
 }
 
 /** @return array{exitCode:int, stdout:string, stderr:string, dry_run:bool} */
-function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, bool $inWorkspace = false): array
+function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, bool $inWorkspace = false, bool $noAnnouncer = false): array
 {
     $channelId = $body['channel_id'] ?? null;
     $dir = admin_existing_channel_dir($channelId, $channelsDir);
@@ -299,6 +299,9 @@ function channel_admin_publish(array $body, string $channelsDir = ADMIN_CHANNELS
     $argv = channel_admin_build_publish_argv((string) $channelId, $body);
     if ($inWorkspace) {
         $argv[] = "--channels-root=$channelsDir";
+    }
+    if ($noAnnouncer) {
+        $argv[] = '--no-announcer';
     }
     $result = admin_run_subprocess($argv);
     return ['dry_run' => $dryRun] + $result;
@@ -422,7 +425,21 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'channels' => channel_admin_list($ctx['channels'], $ctx['series'])]);
+                $channels = channel_admin_list($ctx['channels'], $ctx['series']);
+                if ($ctx['org'] !== null) {
+                    $rows = Db::all('SELECT slug, public_id FROM channels WHERE org_id = ?', [$ctx['org']['id']]);
+                    $bySlug = [];
+                    foreach ($rows as $row) {
+                        $bySlug[$row['slug']] = 't-' . $row['public_id'];
+                    }
+                    foreach ($channels as &$ch) {
+                        if (isset($bySlug[$ch['id']])) {
+                            $ch['watch_key'] = $bySlug[$ch['id']];
+                        }
+                    }
+                    unset($ch);
+                }
+                admin_json_response(200, ['ok' => true, 'channels' => $channels]);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
         }
@@ -430,14 +447,78 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
-            $result = match ($action) {
-                'save_catalog' => channel_admin_save_catalog($body, $ctx['channels'], $ctx['series']),
-                'save_programming' => channel_admin_save_programming($body, $ctx['channels'], $ctx['series']),
-                'publish' => channel_admin_publish($body, $ctx['channels'], $ctx['org'] !== null),
-                'preview_schedule' => channel_admin_preview_schedule($body, $ctx['channels']),
-                default => throw new ChannelAdminValidationError('Unknown action.'),
-            };
-            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
+            if ($ctx['org'] === null) {
+                $result = match ($action) {
+                    'save_catalog' => channel_admin_save_catalog($body, $ctx['channels'], $ctx['series']),
+                    'save_programming' => channel_admin_save_programming($body, $ctx['channels'], $ctx['series']),
+                    'publish' => channel_admin_publish($body, $ctx['channels'], false),
+                    'preview_schedule' => channel_admin_preview_schedule($body, $ctx['channels']),
+                    default => throw new ChannelAdminValidationError('Unknown action.'),
+                };
+                admin_json_response(200, ['ok' => true] + $result);
+            }
+
+            $org = $ctx['org'];
+            $user = $ctx['user'];
+            $result = Orgs::withLock($org['public_id'], static function () use ($action, $body, $ctx, $org, $user): array {
+                if ($action === 'save_catalog') {
+                    $res = channel_admin_save_catalog($body, $ctx['channels'], $ctx['series']);
+                    Audit::log('channel.save_catalog', (int) $user['id'], (int) $org['id'], (string) ($body['channel_id'] ?? ''));
+                    return $res;
+                }
+                if ($action === 'save_programming') {
+                    $channelDir = admin_existing_channel_dir($body['channel_id'] ?? null, $ctx['channels']);
+                    if ($channelDir === null) {
+                        throw new ChannelAdminValidationError('Unknown or invalid channel_id.');
+                    }
+                    $blocks = $body['blocks'] ?? null;
+                    if (!is_array($blocks) || count($blocks) > 24) {
+                        throw new ChannelAdminValidationError('blocks must be a list of at most 24.');
+                    }
+                    $catalog = is_file("$channelDir/catalog.json") ? json_decode((string) file_get_contents("$channelDir/catalog.json"), true) : [];
+                    $carried = array_column(is_array($catalog['series'] ?? null) ? $catalog['series'] : [], 'ref');
+                    foreach ($blocks as $block) {
+                        if (!is_array($block)
+                            || !is_string($block['id'] ?? null) || preg_match('/^[a-z0-9][a-z0-9-]{0,60}$/', $block['id']) !== 1
+                            || !is_string($block['series_id'] ?? null) || !in_array("../../series/{$block['series_id']}/series.json", $carried, true)
+                            || !is_numeric($block['duration'] ?? null) || $block['duration'] < 300 || $block['duration'] > 86400) {
+                            throw new ChannelAdminValidationError('Each block needs a simple id, a series this channel carries, and a duration of 5 minutes to 24 hours.');
+                        }
+                    }
+                    $res = channel_admin_save_programming($body, $ctx['channels'], $ctx['series']);
+                    Audit::log('channel.save_programming', (int) $user['id'], (int) $org['id'], (string) ($body['channel_id'] ?? ''));
+                    return $res;
+                }
+                if ($action === 'publish') {
+                    $dryRun = !empty($body['dry_run']);
+                    if (!$dryRun) {
+                        RateLimit::hit('publish:' . $org['id'], 60, 3600);
+                    }
+                    $noAnnouncer = ((int) (Orgs::limits($org)['announcements_per_month'] ?? 0)) <= 0;
+                    $res = channel_admin_publish($body, $ctx['channels'], true, $noAnnouncer);
+                    if (!$dryRun && $res['exitCode'] === 0) {
+                        $channelDir = admin_existing_channel_dir($body['channel_id'] ?? null, $ctx['channels']);
+                        if ($channelDir !== null && is_file("$channelDir/schedule.json")) {
+                            require_once __DIR__ . '/app/Moderation.php';
+                            require_once __DIR__ . '/app/Providers.php';
+                            require_once __DIR__ . '/app/Studio.php';
+                            Studio::snapshot($channelDir);
+                            $chRow = Db::one('SELECT id FROM channels WHERE org_id = ? AND slug = ?', [$org['id'], $body['channel_id']]);
+                            if ($chRow !== null) {
+                                $schedule = json_decode((string) file_get_contents("$channelDir/schedule.json"), true);
+                                Studio::syncChannelAssets((int) $chRow['id'], is_array($schedule) ? $schedule : []);
+                            }
+                        }
+                        Audit::log('channel.publish', (int) $user['id'], (int) $org['id'], (string) ($body['channel_id'] ?? ''));
+                    }
+                    return $res;
+                }
+                if ($action === 'preview_schedule') {
+                    return channel_admin_preview_schedule($body, $ctx['channels']);
+                }
+                throw new ChannelAdminValidationError('Unknown action.');
+            });
+            admin_json_response(200, ['ok' => true] + StudioContext::scrub($result));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);

@@ -165,33 +165,22 @@ function admin_list_channel_dirs(string $channelsDir = ADMIN_CHANNELS_DIR): arra
  *  channels/publish/src/ScheduleWriter.php. */
 function admin_atomic_write_json(string $path, array $data): void
 {
-    $dir = dirname($path);
-    if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-        throw new RuntimeException("Failed to create directory: $dir");
-    }
-    if (is_file($path)) {
-        // Replace (don't overwrite) a stale .bak: it may be owned by the other user (web server vs CLI)
-        // and not writable, but removing/creating it only needs the directory's group write bit.
-        @unlink($path . '.bak');
-        if (!copy($path, $path . '.bak')) {
-            throw new RuntimeException("Failed to back up existing file before overwriting: $path.bak");
-        }
-        @chmod($path . '.bak', 0664);
-    }
-    $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    if ($json === false) {
-        throw new RuntimeException("Failed to encode JSON for: $path");
-    }
-    static $counter = 0;
-    $tmp = $path . '.' . getmypid() . '.' . (++$counter) . '.tmp';
-    if (file_put_contents($tmp, $json . "\n") === false) {
-        throw new RuntimeException("Failed to write temp file: $tmp");
-    }
-    if (!rename($tmp, $path)) {
-        @unlink($tmp);
-        throw new RuntimeException("Failed to finalize write for: $path");
-    }
-    @chmod($path, 0664); // group-writable: the web server (www-data) and the CLI user share these files
+    require_once __DIR__ . '/JsonFile.php';
+    JsonFile::writeAtomic(
+        $path,
+        $data,
+        JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        0775,
+        true,
+        0664,
+    );
+}
+
+/** Runs $fn while holding an exclusive flock on $lockPath. */
+function admin_with_lock(string $lockPath, callable $fn, bool $nonBlocking = false): mixed
+{
+    require_once __DIR__ . '/JsonFile.php';
+    return JsonFile::withLock($lockPath, $fn, $nonBlocking);
 }
 
 /** The CLI PHP binary to shell out to. PHP_BINARY is unreliable under
@@ -225,10 +214,13 @@ function admin_php_binary(): string
  * *before* it ever reaches this function, not relied on this function to
  * catch.
  *
+ * Uses non-blocking pipes + stream_select() so large stderr/stdout output
+ * can never deadlock on the OS pipe buffer, and enforces $timeoutSeconds.
+ *
  * @param list<string> $argv
- * @return array{exitCode:int, stdout:string, stderr:string}
+ * @return array{exitCode:int, stdout:string, stderr:string, timedOut?:bool}
  */
-function admin_run_subprocess(array $argv, ?string $cwd = null): array
+function admin_run_subprocess(array $argv, ?string $cwd = null, int $timeoutSeconds = 120): array
 {
     $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
     $process = proc_open($argv, $descriptors, $pipes, $cwd ?? ADMIN_ROOT);
@@ -236,10 +228,80 @@ function admin_run_subprocess(array $argv, ?string $cwd = null): array
         throw new RuntimeException('Failed to start subprocess: ' . ($argv[0] ?? ''));
     }
     fclose($pipes[0]);
-    $stdout = stream_get_contents($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+
+    $stdout = '';
+    $stderr = '';
+    $open = [1 => $pipes[1], 2 => $pipes[2]];
+    $deadline = microtime(true) + max(1, $timeoutSeconds);
+    $timedOut = false;
+
+    while ($open !== []) {
+        $remaining = $deadline - microtime(true);
+        if ($remaining <= 0) {
+            $timedOut = true;
+            break;
+        }
+        $read = array_values($open);
+        $write = null;
+        $except = null;
+        $sec = (int) floor($remaining);
+        $usec = (int) (($remaining - $sec) * 1_000_000);
+        $ready = @stream_select($read, $write, $except, $sec, $usec);
+        if ($ready === false) {
+            continue;
+        }
+        foreach ($open as $fd => $stream) {
+            $chunk = fread($stream, 65536);
+            if ($chunk !== false && $chunk !== '') {
+                if ($fd === 1) {
+                    $stdout .= $chunk;
+                } else {
+                    $stderr .= $chunk;
+                }
+            }
+            if (feof($stream)) {
+                fclose($stream);
+                unset($open[$fd]);
+            }
+        }
+    }
+
+    if ($timedOut) {
+        @proc_terminate($process);
+        $grace = microtime(true) + 0.5;
+        while (microtime(true) < $grace) {
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                break;
+            }
+            usleep(20000);
+        }
+        $status = proc_get_status($process);
+        if ($status['running']) {
+            @proc_terminate($process, 9);
+        }
+        foreach ($open as $stream) {
+            $tail = @stream_get_contents($stream);
+            if ($tail !== false && $tail !== '') {
+                if ($stream === $pipes[1]) {
+                    $stdout .= $tail;
+                } else {
+                    $stderr .= $tail;
+                }
+            }
+            fclose($stream);
+        }
+        proc_close($process);
+        return [
+            'exitCode' => 124,
+            'stdout' => $stdout,
+            'stderr' => $stderr . ($stderr !== '' && !str_ends_with($stderr, "\n") ? "\n" : '') . "Timed out after {$timeoutSeconds}s.",
+            'timedOut' => true,
+        ];
+    }
+
     $exitCode = proc_close($process);
-    return ['exitCode' => $exitCode, 'stdout' => (string) $stdout, 'stderr' => (string) $stderr];
+    return ['exitCode' => $exitCode, 'stdout' => $stdout, 'stderr' => $stderr];
 }

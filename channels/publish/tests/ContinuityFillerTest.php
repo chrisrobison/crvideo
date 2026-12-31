@@ -241,4 +241,19 @@ final class ContinuityFillerTest
         Assert::same(1010, $filler[1]['end']);
         Assert::same('b@1000', $filler[1]['program_id']);
     }
+
+    public function testSplitGapAcrossProgramsSplitsStraddlingAndUnownedSegments(): void
+    {
+        $programs = [
+            $this->program('a@0', 0, 1000),
+            $this->program('b@1200', 1200, 1500),
+        ];
+        $segments = ContinuityFiller::splitGapAcrossPrograms(800, 1600, $programs);
+        Assert::same([
+            [800, 1000, 'a@0'],
+            [1000, 1200, null],
+            [1200, 1500, 'b@1200'],
+            [1500, 1600, null],
+        ], $segments);
+    }
 }

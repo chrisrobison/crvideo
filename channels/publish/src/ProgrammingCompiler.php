@@ -103,6 +103,7 @@ final class ProgrammingCompiler
         DateTimeImmutable $windowEnd,
         array $previousPrograms = [],
         int $minimumLeadInSeconds = 0,
+        bool $persistState = true,
     ): array {
         $seriesById = [];
         foreach ($resolvedSeries as $s) {
@@ -112,6 +113,8 @@ final class ProgrammingCompiler
         $groups = []; // one entry per scheduled occurrence that has at least one item -- see BoundaryResolver
         $warnings = [];
         $episodeSets = [];
+        $pendingPins = [];
+        $pendingRotations = [];
 
         foreach ($programming['blocks'] ?? [] as $block) {
             $blockId = is_string($block['id'] ?? null) ? $block['id'] : '';
@@ -161,13 +164,16 @@ final class ProgrammingCompiler
                 continue;
             }
 
-            $pin = EpisodeSetPin::resolve($stateDir, $channelId, $blockId, $approvedIds, $refreshEpisodeSet);
+            $pin = EpisodeSetPin::resolve($stateDir, $channelId, $blockId, $approvedIds, $refreshEpisodeSet, false);
             $pinnedIds = $pin['episodeIds'];
             if (!$pinnedIds) {
                 $warnings[] = "block \"$blockId\": pinned episode set is empty; zero occurrences published for this block.";
                 continue;
             }
             if ($pin['refreshed']) {
+                if (isset($pin['path'], $pin['data'])) {
+                    $pendingPins[] = ['path' => $pin['path'], 'data' => $pin['data']];
+                }
                 $warnings[] = "block \"$blockId\": episode set (re)pinned at version {$pin['version']} (" . count($pinnedIds) . ' episode(s)).';
             }
             $pinnedCount = count($pinnedIds);
@@ -340,10 +346,10 @@ final class ProgrammingCompiler
             }
 
             if ($checkpointCaptured) {
-                RotationState::save(
+                $pendingRotations[] = [
                     $stateDir, $channelId, $blockId, $pin['version'],
                     $checkpointCursor, $checkpointDeferred, $checkpointAltCursor, $checkpointIndex, $checkpointAtToSave,
-                );
+                ];
             }
         }
 
@@ -351,6 +357,14 @@ final class ProgrammingCompiler
         // refuses any overlap; soft/elastic may turn a bounded amount into an
         // explicit, reported delay. See its header.
         $resolved = BoundaryResolver::resolve($groups);
+        if ($persistState) {
+            foreach ($pendingPins as $pendingPin) {
+                EpisodeSetPin::writePin($pendingPin['path'], $pendingPin['data']);
+            }
+            foreach ($pendingRotations as $rotationArgs) {
+                RotationState::save(...$rotationArgs);
+            }
+        }
         $items = $resolved['items'];
         $warnings = [...$warnings, ...$resolved['warnings']];
 

@@ -23,6 +23,10 @@ final class KokoroHttpTtsProvider implements TtsProviderInterface
 
     public function synthesize(string $text, string $voice, float $speed, string $language, string $destWavPath): array
     {
+        $endpointError = self::validateEndpoint($this->endpoint);
+        if ($endpointError !== null) {
+            return ['wavPath' => null, 'sampleRate' => null, 'durationSeconds' => null, 'error' => $endpointError];
+        }
         $url = rtrim($this->endpoint, '/') . '/synthesize';
         $body = json_encode(['text' => $text, 'voice' => $voice, 'speed' => $speed, 'lang' => $language], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
@@ -44,6 +48,7 @@ final class KokoroHttpTtsProvider implements TtsProviderInterface
             CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_FILE => $fh,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_TIMEOUT => $this->timeoutSeconds,
             CURLOPT_CONNECTTIMEOUT => min(10, $this->timeoutSeconds),
             CURLOPT_HEADERFUNCTION => function ($curlHandle, string $line) use (&$responseHeaders): int {
@@ -84,11 +89,113 @@ final class KokoroHttpTtsProvider implements TtsProviderInterface
         return ['wavPath' => $destWavPath, 'sampleRate' => $sampleRate, 'durationSeconds' => $duration, 'error' => null];
     }
 
+    /**
+     * Validates a Kokoro TTS endpoint URL. Allows loopback (for local Kokoro)
+     * or public IPs only; rejects credentials, non-HTTP(S) schemes, and private
+     * / link-local / cloud metadata addresses.
+     *
+     * @return string|null Error message if invalid, null if safe.
+     */
+    public static function validateEndpoint(string $endpoint): ?string
+    {
+        $parts = parse_url($endpoint);
+        if (!is_array($parts)) {
+            return 'Kokoro endpoint is not a valid URL.';
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        if ($scheme !== 'http' && $scheme !== 'https') {
+            return 'Kokoro endpoint must use http or https.';
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return 'Kokoro endpoint may not contain embedded credentials.';
+        }
+        $host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
+        if ($host === '') {
+            return 'Kokoro endpoint is missing a host.';
+        }
+        if ($host === 'localhost' || $host === '127.0.0.1' || $host === '::1') {
+            return null;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return self::isAllowedRemoteIp($host) ? null : "Kokoro endpoint IP ($host) is not allowed.";
+        }
+        $ips = [];
+        $v4 = @gethostbynamel($host);
+        if (is_array($v4)) {
+            $ips = array_merge($ips, $v4);
+        }
+        if (function_exists('dns_get_record')) {
+            $v6 = @dns_get_record($host, DNS_AAAA);
+            if (is_array($v6)) {
+                foreach ($v6 as $rec) {
+                    if (is_string($rec['ipv6'] ?? null)) {
+                        $ips[] = $rec['ipv6'];
+                    }
+                }
+            }
+        }
+        if ($ips === []) {
+            return "Kokoro endpoint host ($host) could not be resolved.";
+        }
+        foreach ($ips as $ip) {
+            if (!self::isAllowedRemoteIp($ip)) {
+                return "Kokoro endpoint host ($host) resolved to disallowed IP ($ip).";
+            }
+        }
+        return null;
+    }
+
+    private static function isAllowedRemoteIp(string $ip): bool
+    {
+        if (str_starts_with(strtolower($ip), '::ffff:')) {
+            $mapped = substr($ip, 7);
+            if (filter_var($mapped, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+                $ip = $mapped;
+            }
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            $long = ip2long($ip);
+            if ($long !== false && (($long & 0xFFC00000) === 0x64400000 || ($long & 0xFF000000) === 0x00000000)) {
+                return false; // 100.64.0.0/10 CGNAT or 0.0.0.0/8
+            }
+        }
+        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+
+    private static function resolveAuthToken(array $ttsConfig, string $endpoint): ?string
+    {
+        $token = is_string($ttsConfig['authToken'] ?? null) ? $ttsConfig['authToken'] : null;
+        if ($token === null || $token === '') {
+            return null;
+        }
+        $bound = $ttsConfig['_authTokenEndpoint'] ?? null;
+        if (is_string($bound) && $bound !== '' && !self::sameOrigin($bound, $endpoint)) {
+            return null;
+        }
+        return $token;
+    }
+
+    private static function sameOrigin(string $a, string $b): bool
+    {
+        $pa = parse_url($a);
+        $pb = parse_url($b);
+        if (!is_array($pa) || !is_array($pb)) {
+            return false;
+        }
+        $sa = strtolower((string) ($pa['scheme'] ?? ''));
+        $sb = strtolower((string) ($pb['scheme'] ?? ''));
+        $ha = strtolower((string) ($pa['host'] ?? ''));
+        $hb = strtolower((string) ($pb['host'] ?? ''));
+        $portA = (int) ($pa['port'] ?? ($sa === 'https' ? 443 : 80));
+        $portB = (int) ($pb['port'] ?? ($sb === 'https' ? 443 : 80));
+        return $sa === $sb && $ha === $hb && $portA === $portB;
+    }
+
     public static function fromConfig(array $ttsConfig): self
     {
         $endpoint = is_string($ttsConfig['endpoint'] ?? null) ? $ttsConfig['endpoint'] : 'http://127.0.0.1:8178';
         $timeout = is_numeric($ttsConfig['timeoutSeconds'] ?? null) ? (int) $ttsConfig['timeoutSeconds'] : 20;
-        $token = is_string($ttsConfig['authToken'] ?? null) ? $ttsConfig['authToken'] : null;
+        $token = self::resolveAuthToken($ttsConfig, $endpoint);
         return new self($endpoint, $timeout, $token);
     }
 
@@ -105,7 +212,11 @@ final class KokoroHttpTtsProvider implements TtsProviderInterface
     public static function listVoices(array $ttsConfig, int $timeoutSeconds = 10): array
     {
         $endpoint = is_string($ttsConfig['endpoint'] ?? null) ? $ttsConfig['endpoint'] : 'http://127.0.0.1:8178';
-        $token = is_string($ttsConfig['authToken'] ?? null) ? $ttsConfig['authToken'] : null;
+        $endpointError = self::validateEndpoint($endpoint);
+        if ($endpointError !== null) {
+            return ['voices' => [], 'error' => $endpointError];
+        }
+        $token = self::resolveAuthToken($ttsConfig, $endpoint);
         $url = rtrim($endpoint, '/') . '/voices';
 
         $headers = [];
@@ -117,6 +228,7 @@ final class KokoroHttpTtsProvider implements TtsProviderInterface
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_TIMEOUT => $timeoutSeconds,
             CURLOPT_CONNECTTIMEOUT => min(5, $timeoutSeconds),
         ]);

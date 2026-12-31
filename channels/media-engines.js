@@ -37,7 +37,7 @@ export function attachMedia(video, url, onFailure = () => {}) {
       if (cancelled) return;
       if (!globalThis.Hls?.isSupported()) throw new Error("HLS is not supported here");
       engine = new globalThis.Hls();
-      engine.on(globalThis.Hls.Events.ERROR, (_e, data) => { if (data.fatal) onFailure(data.details); });
+      engine.on(globalThis.Hls.Events.ERROR, (_e, data) => { if (!cancelled && data.fatal) onFailure(data.details); });
       engine.loadSource(url);
       engine.attachMedia(video);
     }).catch((e) => { if (!cancelled) onFailure(e.message); });
@@ -46,7 +46,7 @@ export function attachMedia(video, url, onFailure = () => {}) {
     script("dash.mediaplayer.min.js").then(() => {
       if (cancelled) return;
       engine = globalThis.dashjs.MediaPlayer().create();
-      engine.on(globalThis.dashjs.MediaPlayer.events.ERROR, () => onFailure("DASH playback error"));
+      engine.on(globalThis.dashjs.MediaPlayer.events.ERROR, () => { if (!cancelled) onFailure("DASH playback error"); });
       engine.initialize(video, url, true);
     }).catch((e) => { if (!cancelled) onFailure(e.message); });
   }

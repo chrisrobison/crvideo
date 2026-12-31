@@ -22,6 +22,8 @@ function decide(show, label, action, data, noteInput) {
   return button(label, async () => { await post(action, { ...data, note: noteInput.value }); await show(); say("Saved."); });
 }
 
+let currentUserRole = null;
+
 const views = {
   async Review() {
     const q = await get("queue");
@@ -32,7 +34,9 @@ const views = {
         return el("article", {}, el("h3", {}, c.name), el("p", { className: "muted" }, `${c.organization} · ${c.plan} · ${c.review_state.replaceAll("_", " ")}`),
           el("a", { href: `../channels/watch.html?ch=t-${c.id}` }, "Preview"), field("Note", n),
           ...["under_review", "approved", "changes_requested", "rejected", "suspended"].map((s) => decide(show, s.replaceAll("_", " "), "review_channel", { id: c.id, state: s }, n)),
-          button(c.featured ? "Stop featuring" : "Feature", async () => { await post("feature", { id: c.id, featured: !c.featured }); await show(); }));
+          currentUserRole === "admin"
+            ? button(c.featured ? "Stop featuring" : "Feature", async () => { await post("feature", { id: c.id, featured: !c.featured }); await show(); })
+            : null);
       })),
       section("Videos waiting for review", q.items.map((i) => {
         const n = note();
@@ -62,13 +66,20 @@ const views = {
   async Organizations() {
     const { organizations } = await get("organizations");
     app.replaceChildren(section("Organizations", organizations.map((o) => {
+      const kind = select(["plan", "storage"], "plan");
       const plan = select(["", "personal", "independent", "professional", "network", "storage_100", "storage_500", "storage_1000"], "");
       const days = input({ type: "number", min: 0, value: 0 });
       const reason = input({});
       return el("article", {}, el("h3", {}, o.name), el("p", { className: "muted" }, `${o.plan} · storage ${o.storage_plan} · ${o.channels} channels · ${(o.storage_bytes / 1e9).toFixed(2)} GB stored`),
         el("details", {}, el("summary", {}, "Grant or remove complimentary access"),
-          field("Plan (empty removes the broadcasting override)", plan), field("Days (0 = no end)", days), field("Reason (recorded)", reason),
-          button("Apply", async () => { await post("set_plan", { org_id: o.id, plan: plan.value, days: Number(days.value), note: reason.value }); await views.Organizations(); say("Saved."); })));
+          field("Kind (used when clearing)", kind),
+          field("Plan (empty removes the override)", plan), field("Days (0 = no end)", days), field("Reason (recorded)", reason),
+          button("Apply", async () => {
+            const resolvedKind = plan.value ? (plan.value.startsWith("storage_") ? "storage" : "plan") : kind.value;
+            await post("set_plan", { org_id: o.id, kind: resolvedKind, plan: plan.value, days: Number(days.value), note: reason.value });
+            await views.Organizations();
+            say("Saved.");
+          })));
     })),
     section("Storage", [button("Reconcile storage with the database", async () => { const r = await post("reconcile_storage", {}); say(JSON.stringify(r)); })]));
   },
@@ -114,6 +125,7 @@ async function start() {
     app.replaceChildren(el("p", {}, "Sign in with a reviewer or administrator account on the ", el("a", { href: "../account/" }, "account page"), "."));
     return;
   }
+  currentUserRole = user.platform_role;
   const names = user.platform_role === "admin" ? Object.keys(views) : ["Review"];
   document.getElementById("tabs").replaceChildren(...names.map((n) => button(n, views[n])));
   await views[names[0]]();

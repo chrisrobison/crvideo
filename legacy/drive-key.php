@@ -1,21 +1,21 @@
 <?php
 declare(strict_types=1);
 
-// scheduler/js/drive-key.php
+// legacy/drive-key.php
 //
 // Serves GOOGLE_API_KEY as a plain ES module, the same shape
 // drive-config.js used to export it as a literal string -- so
-// channel.html's `import { GOOGLE_API_KEY } from "..."` keeps working with
-// a one-line change to *where* it imports from, nothing else.
+// legacy/channel.html's `import { GOOGLE_API_KEY } from "./drive-key.php"`
+// keeps working cleanly.
 //
 // The real value is never committed. In order:
 //   1. the GOOGLE_DRIVE_API_KEY environment variable, or
-//   2. an untracked local PHP file (default scheduler/drive-config.local.php,
-//      override with ?config=... for testing only -- see below) returning:
+//   2. an untracked local PHP file (default scheduler/drive-config.local.php)
+//      returning:
 //        <?php
 //        return ['api_key' => 'YOUR_KEY'];
 //
-// This key is still delivered to every browser that loads channel.html --
+// This key is still delivered to every browser that loads legacy/channel.html --
 // that's inherent to how the Drive REST API is called client-side (see
 // GOOGLE_DRIVE_SETUP.md). Moving it here only gets it out of version
 // control and lets it be rotated without a code change; it is not a
@@ -33,7 +33,7 @@ function drive_key_resolve(): ?string
         return $fromEnv;
     }
 
-    $configPath = __DIR__ . '/../drive-config.local.php';
+    $configPath = __DIR__ . '/../scheduler/drive-config.local.php';
     if (is_file($configPath)) {
         $config = require $configPath;
         if (is_array($config) && is_string($config['api_key'] ?? null) && $config['api_key'] !== '') {

@@ -37,18 +37,38 @@ final class FinderBuilder
     {
     }
 
-    /** Newest mtime among every input file: the cache key. */
+    /** Newest mtime among every input file (kept for backward compatibility). */
     public function sourceMtime(): int
     {
         $newest = 0;
-        foreach ([...$this->glob('/series/*/series.json'), ...$this->glob('/channels/*/catalog.json'), ...$this->glob('/channels/*/meta.json')] as $file) {
+        foreach ($this->inputFiles() as $file) {
             $newest = max($newest, (int) @filemtime($file));
         }
         return $newest;
     }
 
+    /** Stable fingerprint over sorted relative paths, mtimes, and sizes so
+     *  additions, edits, renames, AND deletions invalidate the cache. */
+    public function sourceFingerprint(): string
+    {
+        $prefix = rtrim($this->root, '/');
+        $entries = [];
+        foreach ($this->inputFiles() as $file) {
+            $rel = str_starts_with($file, $prefix) ? substr($file, strlen($prefix)) : $file;
+            $entries[] = $rel . ':' . (int) @filemtime($file) . ':' . (int) @filesize($file);
+        }
+        sort($entries);
+        return hash('sha256', implode("\n", $entries));
+    }
+
+    /** @return list<string> */
+    private function inputFiles(): array
+    {
+        return [...$this->glob('/series/*/series.json'), ...$this->glob('/channels/*/catalog.json'), ...$this->glob('/channels/*/meta.json')];
+    }
+
     /**
-     * @return array{generated_at:string,source_mtime:int,shows:list<array<string,mixed>>}
+     * @return array{generated_at:string,source_mtime:int,source_fingerprint:string,shows:list<array<string,mixed>>}
      */
     public function index(): array
     {
@@ -69,6 +89,7 @@ final class FinderBuilder
         return [
             'generated_at' => gmdate('c'),
             'source_mtime' => $this->sourceMtime(),
+            'source_fingerprint' => $this->sourceFingerprint(),
             'shows' => $shows,
         ];
     }

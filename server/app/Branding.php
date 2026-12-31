@@ -41,7 +41,12 @@ final class Branding
         Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $meta, $theme): void {
             $path = "$ws/channels/{$channel['slug']}/meta.json";
             $current = json_decode((string) @file_get_contents($path), true) ?: [];
-            admin_atomic_write_json($path, array_merge($current, $meta, $theme === null ? [] : ['theme' => ['accent' => $theme]]));
+            $merged = array_merge($current, $meta);
+            if ($theme !== null) {
+                $existingTheme = is_array($current['theme'] ?? null) ? $current['theme'] : [];
+                $merged['theme'] = array_merge($existingTheme, ['accent' => $theme]);
+            }
+            admin_atomic_write_json($path, $merged);
         });
         if (isset($meta['name'])) {
             Db::run('UPDATE channels SET name = ? WHERE id = ?', [$meta['name'], $channel['id']]);
@@ -64,12 +69,20 @@ final class Branding
         Db::run("UPDATE channels SET review_state = 'submitted' WHERE id = ? AND review_state = 'approved'", [$channel['id']]);
         Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $file, $bytes): void {
             $dir = "$ws/channels/{$channel['slug']}";
-            foreach (glob("$dir/logo-*") ?: [] as $old) {
-                unlink($old);
+            $target = "$dir/$file";
+            $tmp = "$target.tmp." . getmypid() . '.' . bin2hex(random_bytes(4));
+            if (file_put_contents($tmp, $bytes) !== strlen($bytes) || !rename($tmp, $target)) {
+                @unlink($tmp);
+                throw new RuntimeException('Failed to write logo file.');
             }
-            file_put_contents("$dir/$file", $bytes);
+            @chmod($target, 0664);
             $meta = json_decode((string) @file_get_contents("$dir/meta.json"), true) ?: [];
             admin_atomic_write_json("$dir/meta.json", ['logo' => $file] + $meta);
+            foreach (glob("$dir/logo-*") ?: [] as $old) {
+                if (basename($old) !== $file && !str_contains(basename($old), '.tmp.')) {
+                    @unlink($old);
+                }
+            }
         });
         Audit::log('channel.logo', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
         return ['logo' => $file];

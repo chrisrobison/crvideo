@@ -7,7 +7,12 @@ declare(strict_types=1);
 
 $path = rawurldecode((string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));
 $denied = '#(^|/)\.'                                        // dotfiles: .git, .env, .publish, .announcer
-    . '|^/+server/(app|config|db|tools|tests)(/|$)'
+    . '|^/+server/(app|config|db|lib|tools|tests)(/|$)'
+    . '|^/+(ia-import|youtube-import)(/|$)'
+    . '|^/+channels/(publish|announcer)(/|$)'
+    . '|^/+channels/(publish|announce|announce-worker|announce-gc)\.php$'
+    . '|^/+channels/(filler/build-quotes|ustv/build-schedule)\.php$'
+    . '|^/+server/download-cache\.php$'
     . '|/tests/'
     . '|\.(log|lock|sql|sh)$'
     . '|\.local\.php$'

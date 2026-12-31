@@ -198,7 +198,9 @@ final class ArchiveMetadataClient
                         CURLOPT_RETURNTRANSFER => true,
                         CURLOPT_TIMEOUT => $this->timeoutSeconds,
                         CURLOPT_FOLLOWLOCATION => true,
+                        CURLOPT_MAXREDIRS => 3,
                         CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+                        CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
                         CURLOPT_HTTPHEADER => ['Accept: application/json'],
                         CURLOPT_USERAGENT => 'curtv-ia-import/1.0',
                     ]);
@@ -217,9 +219,14 @@ final class ArchiveMetadataClient
                     $body = curl_multi_getcontent($ch);
                     $curlError = curl_error($ch);
                     $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                    $effectiveUrl = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
                     curl_multi_remove_handle($mh, $ch);
                     curl_close($ch);
 
+                    if ($effectiveUrl !== '' && !$this->isAllowedUrl($effectiveUrl)) {
+                        $out[$id] = ['raw' => null, 'error' => 'redirected outside archive.org'];
+                        continue;
+                    }
                     if ($curlError !== '' || $this->isTransientStatus($status)) {
                         $retry[] = $id;
                         continue;

@@ -130,7 +130,7 @@ final class EpisodePacker
             return null;
         }
         $d = is_numeric($ep['duration'] ?? null) ? (float) $ep['duration'] : null;
-        return ($d !== null && $d > 0) ? (int) round($d) : $fallbackDuration;
+        return ($d !== null && $d > 0) ? max(1, (int) round($d)) : $fallbackDuration;
     }
 
     private static function packSequential(
@@ -189,12 +189,17 @@ final class EpisodePacker
         // 2. Sequential cursor, bounded to at most one full pass over the pinned list per occurrence (never an unbounded loop, and -- when
         //    allow_repeat_within_block is false, the default -- this bound is also exactly what prevents the same episode airing twice in one occurrence).
         $maxAttempts = $config['allowRepeatWithinBlock'] ? $pinnedCount * 4 : $pinnedCount;
-        for ($attempts = 0; $attempts < $maxAttempts && $remaining > $config['minimumRemaining'] && $pinnedCount > 0; $attempts++) {
+        for ($attempts = 0; $attempts < $maxAttempts && $remaining > 0 && ($config['minimumRemaining'] === 0 || $remaining >= $config['minimumRemaining']) && $pinnedCount > 0; $attempts++) {
             if (!$loop && ($cursor < 0 || $cursor >= $pinnedCount)) {
                 break; // non-looping rotation has run out (or hasn't started) -- leave the rest as a gap, exactly like the non-packing path
             }
             $idx = Recurrence::floorMod($cursor, $pinnedCount);
             $episodeId = $pinnedIds[$idx];
+
+            if (!$config['allowRepeatWithinBlock'] && isset($scheduledIds[$episodeId])) {
+                $cursor++;
+                continue;
+            }
 
             if ($trySchedule($episodeId, $idx)) {
                 $cursor++;
@@ -215,6 +220,9 @@ final class EpisodePacker
             if ($config['onUnfit'] === 'skip_for_block') {
                 $found = null;
                 for ($lookahead = 1; $lookahead <= $pinnedCount; $lookahead++) {
+                    if (!$loop && ($cursor + $lookahead) >= $pinnedCount) {
+                        break;
+                    }
                     $candidateIdx = Recurrence::floorMod($cursor + $lookahead, $pinnedCount);
                     $candidateId = $pinnedIds[$candidateIdx];
                     if (!$config['allowRepeatWithinBlock'] && isset($scheduledIds[$candidateId])) {
@@ -224,7 +232,7 @@ final class EpisodePacker
                     if ($d !== null) {
                         $candidateLeftover = $remaining - $d;
                         if ($d + $config['safetyMargin'] <= $remaining && !($candidateLeftover > 0 && $candidateLeftover < $config['minimumRemaining'])) {
-                            $found = ['idx' => $candidateIdx, 'id' => $candidateId];
+                            $found = ['idx' => $candidateIdx, 'id' => $candidateId, 'lookahead' => $lookahead];
                             break;
                         }
                     }
@@ -246,7 +254,7 @@ final class EpisodePacker
                         $scanCursor++;
                     }
                     $trySchedule($found['id'], $found['idx']);
-                    $cursor = $found['idx'] + 1;
+                    $cursor = $loop ? ($found['idx'] + 1) : ($cursor + $found['lookahead'] + 1);
                     continue;
                 }
                 // Nothing else fits either -- degrades to exactly what "defer" would do

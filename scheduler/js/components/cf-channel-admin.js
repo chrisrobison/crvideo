@@ -1,229 +1,31 @@
 // cf-channel-admin — the PROGRAMMING tab: "Programming — Visual Grid".
 //
 // Edits a channel's recurring programming template (channels/<id>/
-// programming.json) on a week grid, matching the CURTV Admin revamp mockups:
-//
-//   left   : channel picker + "Shows & Series" (the channel's catalog.json
-//            series; + manages the catalog)
-//   center : the weekly grid. Every block is drawn where its recurrence puts
-//            it (daily -> every column, weekly -> its weekday, monthly -> the
-//            day of month, for the week on screen)
-//   right  : the selected block's editor (Block Settings / Content / Metadata)
-//
-// Same server contract as before (server/channel-admin.php): `save_catalog`
-// rewrites the series refs, `save_programming` writes ALL of a channel's
-// blocks at once, `publish` runs channels/publish.php (dry-run or real). Edits
-// are local until "Save Changes". Unlike the old per-field form, a block is
-// edited by overlaying fields onto the original object, so fields this UI has
-// no control for (title, description, ...) survive a save.
-//
-// The AI continuity announcer (server/announcer-admin.php) and Publish live
-// in dialogs opened from the "..." menu; their behaviour is unchanged.
-//
-// A block's recurrence supports ONE weekday (`weekly`) -- see
-// channels/publish/src/Recurrence.php -- so the Days chips are exclusive in
-// Weekly mode and all-on (disabled) in Daily mode.
+// programming.json) on a week grid. Helpers live in channel-admin/*.js.
 //
 // The endpoints behind this require a platform administrator (docs/accounts.md).
 
-import { baseComponentCSS, escapeHtml, toast, appMediaUrl } from "../utils.js";
-import { channelAdminApi, seriesAdminApi, announcerAdminApi } from "../admin-api.js";
+import { baseComponentCSS, escapeHtml, toast } from "../utils.js";
+import { channelAdminApi, explorerAdminApi, announcerAdminApi } from "../admin-api.js";
 import { TOPICS, publish, subscribe } from "../../../js/bus.js";
-import { icon, uiKitCSS, thumbHtml, swatchStyle, wireMenus } from "./ui-kit.js";
-
-const WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
-const DAY_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const PACKING_MODES = [["sequential", "Sequential (keep order)"], ["best_fit", "Best fit (minimize gaps)"], ["hybrid", "Hybrid (order, then fill)"]];
-const ON_UNFIT_POLICIES = [["defer", "Defer to a bigger slot"], ["skip_for_block", "Skip for this block"], ["allow_overrun", "Allow overrun"]];
-const BOUNDARY_MODES = [["hard", "Hard (never starts late)"], ["soft", "Soft (prefer to fit, may use filler)"], ["elastic", "Elastic (may start late)"]];
-const DURATIONS = [900, 1200, 1800, 2700, 3600, 5400, 7200, 10800, 14400];
-const HOUR_PX = 46;
-
-const ANNOUNCEMENT_TYPES = ["coming_up_next", "now_showing", "still_ahead", "channel_id", "lineup_preview", "return_from_break"];
-const SUPPRESS_MODES = ["short", "suppress", "normal"];
-const WRITER_PROVIDERS = ["claude-cli", "template", "mock"];
-
-// ---------- Continuity announcer section ----------
-
-const DEFAULT_ANNOUNCER_CONFIG = {
-  enabled: false,
-  voice: "af_heart",
-  speed: 1.0,
-  language: "en-us",
-  style: "Clear, friendly broadcast announcer",
-  tone: "Neutral, warm, professional",
-  targetDuration: 12,
-  types: ["coming_up_next"],
-  consecutiveSameSeries: "short",
-  writer: { provider: "claude-cli", model: "sonnet" },
-  tts: { provider: "kokoro-http", endpoint: "http://127.0.0.1:8178" },
-};
-
-function announcerRowHtml(entry) {
-  const statusPill = entry.status === "ready" ? "" : " muted";
-  return `
-    <div class="an-row" data-transition="${escapeHtml(entry.transitionId || "")}" data-hash="${escapeHtml(entry.scriptHash || "")}">
-      <div class="an-row-top">
-        <span class="pill${statusPill}">${escapeHtml(entry.type || "")}</span>
-        <span class="muted">${escapeHtml(entry.transitionId || "")}</span>
-        <span class="muted">${entry.duration ? `${Number(entry.duration).toFixed(1)}s` : ""}</span>
-        <span class="muted">${escapeHtml(entry.status || "unknown")}</span>
-        <span class="spacer"></span>
-        <button class="an-edit-btn ghost" data-hash="${escapeHtml(entry.scriptHash || "")}">Edit</button>
-        <button class="an-regen-btn ghost" data-transition="${escapeHtml(entry.transitionId || "")}">Regenerate</button>
-      </div>
-      <div class="an-row-text">${escapeHtml(entry.text || "")}</div>
-      ${entry.audio ? `<audio controls preload="none" src="${escapeHtml(appMediaUrl(entry.audio))}"></audio>` : `<span class="muted">No audio yet.</span>`}
-    </div>
-  `;
-}
-
-function announcerSectionHtml(channelId, announcer) {
-  const hasJson = !!announcer?.hasAnnouncerJson;
-  const cfg = { ...DEFAULT_ANNOUNCER_CONFIG, ...(announcer?.config || {}) };
-  const writer = { ...DEFAULT_ANNOUNCER_CONFIG.writer, ...(cfg.writer || {}) };
-  const types = Array.isArray(cfg.types) && cfg.types.length ? cfg.types : DEFAULT_ANNOUNCER_CONFIG.types;
-  const announcements = Array.isArray(announcer?.announcements) ? announcer.announcements : [];
-  const queue = announcer?.queue || { pending: 0, running: 0, done: 0, error: 0 };
-  const queueBusy = queue.pending > 0 || queue.running > 0;
-
-  return `
-    <section class="announcer-section" data-channel="${escapeHtml(channelId)}">
-      <h2>Continuity announcer</h2>
-      ${!hasJson ? `<p class="hint-note">Not configured yet for this channel -- nothing is generated until you save a config below (the single opt-in gate).</p>` : ""}
-      <div class="block-grid">
-        <label class="field"><div class="field-value"><label class="loop-label"><input type="checkbox" class="an-enabled" ${cfg.enabled ? "checked" : ""}> Enabled</label></div></label>
-        <label class="field">Voice<div class="field-value"><input class="an-voice" value="${escapeHtml(cfg.voice)}" list="an-voices-${escapeHtml(channelId)}"><datalist id="an-voices-${escapeHtml(channelId)}"></datalist></div></label>
-        <label class="field">Speed<div class="field-value"><input class="an-speed" type="number" step="0.1" min="0.5" max="2.0" value="${cfg.speed}"></div></label>
-        <label class="field">Language<div class="field-value"><input class="an-language" value="${escapeHtml(cfg.language)}"></div></label>
-        <label class="field">Target duration (s)<div class="field-value"><input class="an-duration" type="number" min="5" max="60" value="${cfg.targetDuration}"></div></label>
-        <label class="field">Consecutive same-series<div class="field-value"><select class="an-suppress">
-          ${SUPPRESS_MODES.map((m) => `<option value="${m}" ${m === cfg.consecutiveSameSeries ? "selected" : ""}>${m}</option>`).join("")}
-        </select></div></label>
-        <label class="field">Writer provider<div class="field-value"><select class="an-writer-provider">
-          ${WRITER_PROVIDERS.map((p) => `<option value="${p}" ${p === writer.provider ? "selected" : ""}>${p}</option>`).join("")}
-        </select></div></label>
-        <label class="field">Writer model<div class="field-value"><input class="an-writer-model" value="${escapeHtml(writer.model || "")}"></div></label>
-      </div>
-      <label class="field">Style<div class="field-value"><input class="an-style" value="${escapeHtml(cfg.style)}"></div></label>
-      <label class="field">Tone<div class="field-value"><input class="an-tone" value="${escapeHtml(cfg.tone)}"></div></label>
-      <div class="field">Announcement types<div class="field-value">
-        <div class="series-checklist">
-          ${ANNOUNCEMENT_TYPES.map((t) => `
-            <label class="series-check"><input type="checkbox" class="an-type-input" value="${t}" ${types.includes(t) ? "checked" : ""}> ${t}</label>
-          `).join("")}
-        </div>
-      </div></div>
-      <div class="row an-toolbar" style="gap:8px; flex-wrap:wrap; align-items:center;">
-        <button class="an-voices-btn ghost">Load voices from Kokoro</button>
-        <button class="an-preview-btn ghost">Preview voice</button>
-        <button class="an-save-btn primary">Save announcer config</button>
-        <button class="an-generate-btn" ${hasJson ? "" : "disabled"}>Generate missing (queue)</button>
-        <span class="pill ${queueBusy ? "" : "muted"}">queue: ${queue.pending} pending · ${queue.running} running · ${queue.error} error</span>
-      </div>
-      <audio class="an-preview-audio" controls hidden></audio>
-      <pre class="an-output hidden"></pre>
-
-      <h2 style="margin-top:16px;">Announcements (${announcements.length})</h2>
-      <div class="an-list">
-        ${announcements.map(announcerRowHtml).join("") || `<span class="muted">No announcements generated yet.</span>`}
-      </div>
-    </section>
-  `;
-}
-
-// ---------- time helpers ----------
-
-const pad2 = (n) => String(n).padStart(2, "0");
-
-function parseHM(t) {
-  const m = /^(\d{1,2}):(\d{2})/.exec(String(t || ""));
-  return m ? Number(m[1]) * 60 + Number(m[2]) : 0;
-}
-
-/** "13:05" -> "1:05 PM"; withSuffix=false -> "1:05". */
-function fmt12(min, withSuffix = true) {
-  const m = ((min % 1440) + 1440) % 1440;
-  const h24 = Math.floor(m / 60);
-  const h = h24 % 12 || 12;
-  return `${h}:${pad2(m % 60)}${withSuffix ? (h24 < 12 ? " AM" : " PM") : ""}`;
-}
-
-function fmtDuration(sec) {
-  const m = Math.round(sec / 60);
-  if (m % 60 === 0) return `${m / 60} hour${m === 60 ? "" : "s"}`;
-  if (m > 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
-  return `${m} min`;
-}
-
-function fmtShort(sec) {
-  const m = Math.round(sec / 60);
-  return m % 60 === 0 ? `${m / 60}h` : m > 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}m`;
-}
-
-function mondayOf(date) {
-  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  return d;
-}
-
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const monthDay = (d) => `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-
-function tzLabel(tz) {
-  try {
-    const short = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }).formatToParts(new Date()).find((p) => p.type === "timeZoneName")?.value;
-    return short ? `${tz} (${short})` : tz;
-  } catch { return tz; }
-}
-
-/** Which weekday columns (0=Mon..6=Sun) a block airs on, for the displayed week's dates. */
-function blockDays(block, weekDates) {
-  const rec = block.recurrence || {};
-  if (rec.frequency === "weekly") {
-    const i = WEEKDAYS.indexOf(String(rec.weekday || "").toLowerCase());
-    return i >= 0 ? [i] : [];
-  }
-  if (rec.frequency === "monthly") {
-    const dom = Number(rec.day_of_month) || 1;
-    return weekDates.map((d, i) => (d.getDate() === dom ? i : -1)).filter((i) => i >= 0);
-  }
-  return [0, 1, 2, 3, 4, 5, 6];
-}
-
-function recurrenceSummary(block) {
-  const rec = block.recurrence || {};
-  if (rec.frequency === "weekly") return `${DAY_ABBR[Math.max(0, WEEKDAYS.indexOf(String(rec.weekday || "").toLowerCase()))]} (weekly)`;
-  if (rec.frequency === "monthly") return `Day ${rec.day_of_month || 1} (monthly)`;
-  return "Mon – Sun (daily)";
-}
-
-let uidSeq = 0;
-const stripLocal = (b) => { const { _uid, _new, ...rest } = b; return rest; };
-
-function blankBlock(seriesId, seriesTitle, weekdayIdx, startMin, tz) {
-  const idBase = String(seriesId || "block").replace(/[^a-z0-9-]/g, "-");
-  return {
-    _uid: ++uidSeq, _new: true,
-    id: `${idBase}-${Math.random().toString(36).slice(2, 6)}`,
-    title: seriesTitle || "",
-    type: "series",
-    series_id: seriesId || "",
-    recurrence: weekdayIdx == null
-      ? { frequency: "daily", time: `${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`, timezone: tz }
-      : { frequency: "weekly", weekday: WEEKDAYS[weekdayIdx], time: `${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`, timezone: tz },
-    duration: 3600,
-    rotation: { mode: "sequential", loop: true, anchor_date: new Date().toISOString().slice(0, 10) },
-    boundary: { mode: "hard" },
-  };
-}
+import { icon, uiKitCSS, thumbHtml, swatchStyle, wireMenus, wireImgFallback } from "./ui-kit.js";
+import {
+  DAY_ABBR, HOUR_PX, pad2, parseHM, fmt12, fmtShort, mondayOf, monthDay, tzLabel,
+  blockDays, recurrenceSummary, nextUid, stripLocal, blankBlock, validateBlocks,
+  seriesStatusCounts, blockSettingsHtml, blockContentHtml, blockMetaHtml, applyBlockField,
+} from "./channel-admin/channel-admin-blocks.js";
+import { openCatalogDialog, openPublishDialog } from "./channel-admin/channel-admin-publish.js";
+import { renderAnnouncerDialog } from "./channel-admin/channel-admin-announcer.js";
 
 class CfChannelAdmin extends HTMLElement {
   constructor() {
     super();
     this._channels = [];
-    this._series = []; // full series-admin list (id,title,thumbnail_url,episode_count,episodes[])
+    this._series = []; // compact explorer-admin series_index rows
     this._seriesById = new Map();
+    this._seriesDetails = new Map(); // lazy explorer-admin series detail cache (for Content tab rotation list)
+    this._detailLoading = null;
+    this._detailGen = 0;
     this._loading = true;
     this._error = null;
     this._chId = null;
@@ -245,6 +47,7 @@ class CfChannelAdmin extends HTMLElement {
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" });
       this._render();
+      wireImgFallback(this.shadowRoot);
     }
     // Explorer hand-off: reveal a channel (and programming block). Pure navigation.
     subscribe(TOPICS.PROGRAMMING_CHANNEL_OPEN, ({ data }) => {
@@ -273,9 +76,10 @@ class CfChannelAdmin extends HTMLElement {
   async reload() {
     this._loading = true;
     this._error = null;
+    this._seriesDetails.clear();
     this._renderAll();
     try {
-      const [channels, series] = await Promise.all([channelAdminApi.list(), seriesAdminApi.list()]);
+      const [channels, series] = await Promise.all([channelAdminApi.list(), explorerAdminApi.seriesIndex()]);
       this._channels = channels;
       this._series = series;
       this._seriesById = new Map(series.map((s) => [s.id, s]));
@@ -301,7 +105,24 @@ class CfChannelAdmin extends HTMLElement {
       this._announcerError = e.message;
     }
     const dlg = this.shadowRoot.querySelector(".announcer-dlg");
-    if (dlg?.open) this._renderAnnouncerDialog();
+    if (dlg?.open) renderAnnouncerDialog(dlg, this._channel(), this._announcer, this._announcerError, () => this._reloadAnnouncer());
+  }
+
+  async _ensureSeriesDetail(seriesId) {
+    if (!seriesId || this._seriesDetails.has(seriesId)) return;
+    const gen = ++this._detailGen;
+    this._detailLoading = seriesId;
+    try {
+      const detail = await explorerAdminApi.series(seriesId);
+      if (gen !== this._detailGen) return;
+      this._seriesDetails.set(seriesId, detail);
+    } catch { /* fall back to status_counts only */ }
+    finally {
+      if (gen === this._detailGen) this._detailLoading = null;
+    }
+    if (gen === this._detailGen && this._tab === "content" && this._sel()?.series_id === seriesId) {
+      this._renderEditor();
+    }
   }
 
   _channel() { return this._channels.find((c) => c.id === this._chId) || null; }
@@ -317,7 +138,7 @@ class CfChannelAdmin extends HTMLElement {
   _loadChannel(id, prevBlockId = null) {
     const c = this._channels.find((x) => x.id === id);
     this._chId = id;
-    this._blocks = (c?.programming_blocks || []).map((b) => ({ ...JSON.parse(JSON.stringify(b)), _uid: ++uidSeq }));
+    this._blocks = (c?.programming_blocks || []).map((b) => ({ ...JSON.parse(JSON.stringify(b)), _uid: nextUid() }));
     this._saved = new Map(this._blocks.map((b) => [b._uid, JSON.stringify(stripLocal(b))]));
     const keep = prevBlockId ? this._blocks.find((b) => b.id === prevBlockId) : null;
     this._selUid = (keep || this._blocks[0])?._uid ?? null;
@@ -334,7 +155,7 @@ class CfChannelAdmin extends HTMLElement {
   _catalogSeries() {
     const c = this._channel();
     if (!c) return [];
-    return c.series_refs.map((r) => r.series_id).filter(Boolean).map((id) => this._seriesById.get(id) || { id, title: id, episode_count: 0, episodes: [], missing: true });
+    return c.series_refs.map((r) => r.series_id).filter(Boolean).map((id) => this._seriesById.get(id) || { id, title: id, episode_count: 0, status_counts: {}, missing: true });
   }
 
   _seriesTitle(id) { return this._seriesById.get(id)?.title || id || "Untitled"; }
@@ -483,13 +304,11 @@ class CfChannelAdmin extends HTMLElement {
     if (this._loading) { left.innerHTML = `<div class="empty">Loading…</div>`; return; }
     if (this._error) { left.innerHTML = `<div class="error">Could not load channels: ${escapeHtml(this._error)}</div>`; return; }
     if (!this._channels.length) { left.innerHTML = `<div class="empty">No channels found under channels/*/meta.json yet.</div>`; return; }
-    const c = this._channel();
     const usedSeries = new Set(this._blocks.map((b) => b.series_id));
     const all = this._catalogSeries();
     const q = this._showSearch.trim().toLowerCase();
-    const cnt = (s) => { const r = { approved: 0, candidate: 0 }; for (const e of s.episodes || []) if (e.status in r) r[e.status]++; return r; };
     const shown = all.filter((s) => {
-      const k = cnt(s);
+      const k = seriesStatusCounts(s);
       if (this._chip === "scheduled" && !usedSeries.has(s.id)) return false;
       if (this._chip === "approved" && !k.approved) return false;
       if (this._chip === "candidate" && !k.candidate) return false;
@@ -510,7 +329,7 @@ class CfChannelAdmin extends HTMLElement {
       </div>
       <div class="panel-body shows-list">
         ${shown.map((s) => {
-          const k = cnt(s);
+          const k = seriesStatusCounts(s);
           return `<div class="show ${this._focusSeries === s.id ? "on" : ""}" data-id="${escapeHtml(s.id)}">
             ${thumbHtml(s.thumbnail_url)}
             <div class="meta"><div class="t">${escapeHtml(s.title)}</div><div class="s">${s.episode_count || 0} episodes</div>
@@ -533,7 +352,7 @@ class CfChannelAdmin extends HTMLElement {
     });
     left.querySelector(".show-search").addEventListener("input", (e) => { this._showSearch = e.target.value; const pos = e.target.selectionStart; this._renderLeft(); const i = root.querySelector(".show-search"); i.focus(); i.setSelectionRange(pos, pos); });
     left.querySelector(".chip-row").addEventListener("click", (e) => { const b = e.target.closest("[data-chip]"); if (b) { this._chip = b.dataset.chip; this._renderLeft(); } });
-    left.querySelector(".add-series").addEventListener("click", () => this._openCatalog());
+    left.querySelector(".add-series").addEventListener("click", () => openCatalogDialog(this.shadowRoot.querySelector(".catalog-dlg"), this._channel(), this._series, (ids) => this._saveCatalog(ids)));
     wireMenus(left, this._ctl.signal);
     left.querySelector(".shows-list").addEventListener("click", (e) => {
       const row = e.target.closest(".show");
@@ -585,8 +404,12 @@ class CfChannelAdmin extends HTMLElement {
     center.querySelector(".grid-menu .menu-pop").addEventListener("click", (e) => {
       const act = e.target.closest("[data-act]")?.dataset.act;
       if (act === "add") this._addBlock(this._focusSeries || this._sel()?.series_id || this._catalogSeries()[0]?.id);
-      if (act === "publish") this._openPublish();
-      if (act === "announcer") this._openAnnouncer();
+      if (act === "publish") openPublishDialog(this.shadowRoot.querySelector(".publish-dlg"), this._channel(), this._anyDirty(), this._blocks[0]?.recurrence?.timezone || "UTC");
+      if (act === "announcer") {
+        const dlg = this.shadowRoot.querySelector(".announcer-dlg");
+        renderAnnouncerDialog(dlg, this._channel(), this._announcer, this._announcerError, () => this._reloadAnnouncer());
+        dlg.showModal();
+      }
       if (act === "discard") { if (this._anyDirty() && confirm("Discard all unsaved programming changes?")) { this._loadChannel(this._chId, this._sel()?.id); this._renderAll(); } }
       if (act === "reload") this.reload();
     });
@@ -602,17 +425,15 @@ class CfChannelAdmin extends HTMLElement {
     const colBlocks = Array.from({ length: 7 }, () => []);
     for (const b of this._blocks) for (const d of blockDays(b, dates)) colBlocks[d].push(b);
 
-    const cols = colBlocks.map((list, d) => {
+    const cols = colBlocks.map((list) => {
       const items = list.map((b) => ({ b, s: parseHM(b.recurrence?.time), e: Math.min(1440, parseHM(b.recurrence?.time) + Math.max(5, Math.round((b.duration || 1800) / 60))) }))
         .sort((x, y) => x.s - y.s || y.e - x.e);
-      // Greedy lane assignment so overlapping blocks sit side by side.
       const laneEnd = [];
       for (const it of items) {
         let l = laneEnd.findIndex((end) => end <= it.s);
         if (l < 0) { l = laneEnd.length; laneEnd.push(0); }
         laneEnd[l] = it.e; it.lane = l;
       }
-      // lanes in each overlap cluster
       for (const it of items) {
         const overlapping = items.filter((o) => o.s < it.e && o.e > it.s);
         it.lanes = Math.max(...overlapping.map((o) => o.lane)) + 1;
@@ -674,8 +495,16 @@ class CfChannelAdmin extends HTMLElement {
       return;
     }
     const s = this._seriesById.get(b.series_id);
+    if (this._tab === "content" && b.series_id && !this._seriesDetails.has(b.series_id)) {
+      this._ensureSeriesDetail(b.series_id);
+    }
     const startMin = parseHM(b.recurrence?.time);
     const endMin = startMin + Math.round((b.duration || 0) / 60);
+    const bodyHtml = this._tab === "settings"
+      ? blockSettingsHtml(b)
+      : this._tab === "content"
+        ? blockContentHtml(b, s, this._seriesDetails.get(b.series_id), this._catalogSeries(), this._detailLoading === b.series_id)
+        : blockMetaHtml(b, this._seriesTitle(b.series_id));
     panel.innerHTML = `
       <div class="panel-head editor-head"><h2>${icon("calendar", 18)} Programming Block</h2></div>
       <div class="blk-card">
@@ -688,7 +517,7 @@ class CfChannelAdmin extends HTMLElement {
       <div class="tabs pill-tabs editor-tabs">
         ${[["settings", "Block Settings"], ["content", "Content"], ["meta", "Metadata"]].map(([k, l]) => `<button data-tab="${k}" class="${this._tab === k ? "on" : ""}">${l}</button>`).join("")}
       </div>
-      <div class="editor-body">${this._tab === "settings" ? this._settingsHtml(b) : this._tab === "content" ? this._contentHtml(b) : this._metaHtml(b)}</div>
+      <div class="editor-body">${bodyHtml}</div>
       <div class="editor-foot">
         <button class="outline del">${icon("trash", 15)} Delete</button>
         <button class="outline dup">${icon("copy", 15)} Duplicate</button>
@@ -711,90 +540,24 @@ class CfChannelAdmin extends HTMLElement {
     this._wireEditorFields(panel, b);
   }
 
-  _settingsHtml(b) {
-    const rec = b.recurrence || {};
-    const freq = rec.frequency || "daily";
-    const wd = WEEKDAYS.indexOf(String(rec.weekday || "").toLowerCase());
-    const packing = b.packing || {};
-    const pOn = packing.enabled === true;
-    const boundary = b.boundary || {};
-    const bMode = boundary.mode || "hard";
-    const dur = Number(b.duration) || 0;
-    const durOpts = DURATIONS.includes(dur) ? DURATIONS : [...DURATIONS, dur].sort((x, y) => x - y);
-    return `
-      <div class="sect"><h3>${icon("repeat", 17)} Recurrence</h3><div class="rows">
-        <div class="frow"><label>Pattern</label><select data-f="freq">${[["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"]].map(([v, l]) => `<option value="${v}" ${v === freq ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-        ${freq === "monthly"
-          ? `<div class="frow"><label>Day of month</label><input type="number" min="1" max="31" data-f="dom" value="${rec.day_of_month || 1}"></div>`
-          : `<div class="frow"><label>Days</label><div class="days">${DAY_ABBR.map((d, i) => `<label class="daychip ${freq === "daily" ? "off" : ""}"><input type="${freq === "daily" ? "checkbox" : "radio"}" name="wd" data-f="wd" value="${i}" ${freq === "daily" || i === wd ? "checked" : ""} ${freq === "daily" ? "disabled" : ""}>${d}</label>`).join("")}</div></div>
-             ${freq === "weekly" ? `<div class="hint-note" style="margin-left:128px">A block repeats on one weekday. For several days, use Daily or duplicate the block.</div>` : ""}`}
-      </div></div>
-      <div class="sect"><h3>${icon("clock", 17)} Duration &amp; Timing</h3><div class="rows">
-        <div class="frow"><label>Start Time</label><div class="inline"><input type="time" data-f="time" value="${escapeHtml(rec.time || "00:00")}"><select data-f="duration">${durOpts.map((d) => `<option value="${d}" ${d === dur ? "selected" : ""}>${fmtDuration(d)}${DURATIONS.includes(d) ? "" : " (custom)"}</option>`).join("")}</select></div></div>
-        <div class="frow"><label>Timezone</label><input data-f="tz" value="${escapeHtml(rec.timezone || "UTC")}" placeholder="America/Los_Angeles"></div>
-      </div></div>
-      <div class="sect"><h3>${icon("play", 17)} Episode Rotation</h3><div class="rows">
-        <div class="frow"><label>Rotation Mode</label><select data-f="rot-mode" disabled><option>Sequential (in order)</option></select></div>
-        <div class="frow"><label>Anchor date</label><input type="date" data-f="anchor" value="${escapeHtml(b.rotation?.anchor_date || "")}"></div>
-        <label class="check" style="margin-left:128px"><input type="checkbox" data-f="loop" ${b.rotation?.loop !== false ? "checked" : ""}> Loop when reaching the end</label>
-      </div></div>
-      <div class="sect"><h3>${icon("layers", 17)} Packing &amp; Fit</h3><div class="rows">
-        <div class="frow"><label>Packing Mode</label><select data-f="pack-mode"><option value="" ${pOn ? "" : "selected"}>Single episode (no packing)</option>${PACKING_MODES.map(([v, l]) => `<option value="${v}" ${pOn && (packing.mode || "sequential") === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-        ${pOn ? `
-        <div class="frow"><label>On Unfit</label><select data-f="pack-unfit">${ON_UNFIT_POLICIES.map(([v, l]) => `<option value="${v}" ${(packing.on_unfit || "defer") === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-        <div class="frow"><label>Keep free (s)</label><div class="inline"><input type="number" min="0" data-f="pack-min" value="${packing.minimum_remaining ?? 0}" title="Leave at least this much time"><input type="number" min="0" data-f="pack-margin" value="${packing.safety_margin ?? 0}" title="Safety margin (seconds)"></div></div>
-        <label class="check" style="margin-left:128px"><input type="checkbox" data-f="pack-repeat" ${packing.allow_repeat_within_block ? "checked" : ""}> Allow the same episode twice in one airing</label>
-        <div class="hint-note" style="margin-left:128px">Keep free = minimum remaining · safety margin. “Defer” waits for a bigger slot rather than guessing.</div>` : ""}
-      </div></div>
-      <div class="sect"><h3>${icon("swap", 17)} Boundary Behavior</h3><div class="rows">
-        <div class="frow"><label>Boundary</label><select data-f="b-mode">${BOUNDARY_MODES.map(([v, l]) => `<option value="${v}" ${v === bMode ? "selected" : ""}>${l}</option>`).join("")}</select></div>
-        ${bMode !== "hard" ? `<div class="frow"><label>Max delay (s)</label><input type="number" min="0" data-f="b-delay" value="${boundary.max_delay ?? 300}"></div>` : ""}
-      </div></div>`;
-  }
-
-  _contentHtml(b) {
-    const s = this._seriesById.get(b.series_id);
-    const eps = s?.episodes || [];
-    const k = { approved: 0, candidate: 0, rejected: 0 };
-    for (const e of eps) if (e.status in k) k[e.status]++;
-    const approved = eps.filter((e) => e.status === "approved").slice(0, 8);
-    return `
-      <div class="sect"><h3>${icon("film", 17)} Series</h3><div class="rows">
-        <div class="frow"><label>Series</label><select data-f="series">${(this._catalogSeries().some((x) => x.id === b.series_id) ? [] : [{ id: b.series_id, title: b.series_id }]).concat(this._catalogSeries()).map((x) => `<option value="${escapeHtml(x.id)}" ${x.id === b.series_id ? "selected" : ""}>${escapeHtml(x.title)}</option>`).join("")}</select></div>
-        <div class="hint-note">Only series in this channel's catalog can be scheduled. Use + in Shows &amp; Series to add more.</div>
-        <div class="chip-row"><span class="pill" data-tone="approved">${k.approved} approved</span><span class="pill" data-tone="candidate">${k.candidate} candidate</span><span class="pill" data-tone="rejected">${k.rejected} rejected</span></div>
-        ${k.approved === 0 ? `<div class="warn-note">No approved episodes — this block will compile to nothing until some are approved in Series Review.</div>` : ""}
-      </div></div>
-      <div class="sect"><h3>${icon("list", 17)} Next in rotation</h3><div class="rows">
-        ${approved.map((e) => `<div class="ep-mini">${thumbHtml(e.thumbnail_url)}<span>${escapeHtml(e.title)}</span></div>`).join("") || `<span class="hint-note">Nothing approved yet.</span>`}
-      </div></div>`;
-  }
-
-  _metaHtml(b) {
-    return `
-      <div class="sect"><h3>${icon("info", 17)} Metadata</h3><div class="rows">
-        <div class="frow"><label>Block id</label><input data-f="id" value="${escapeHtml(b.id || "")}"></div>
-        <div class="frow"><label>Title</label><input data-f="title" value="${escapeHtml(b.title || "")}" placeholder="${escapeHtml(this._seriesTitle(b.series_id))}"></div>
-        <div class="frow" style="align-items:start"><label>Description</label><textarea data-f="desc" rows="4">${escapeHtml(b.description || "")}</textarea></div>
-        <div class="hint-note">The id is the block's stable key (used in schedule occurrence ids and rotation state) — change it only for new blocks.</div>
-      </div></div>`;
-  }
-
   _wireEditorFields(panel, b) {
     const body = panel.querySelector(".editor-body");
     const refreshAll = (full) => {
       this._renderGrid();
       if (full) this._renderEditor(); else this._refreshEditorChrome();
     };
+    const onField = (el) => {
+      const res = applyBlockField(b, el, (id) => this._seriesTitle(id));
+      if (res) refreshAll(res.full);
+    };
     body.addEventListener("input", (e) => {
-      if (e.target.matches("[data-f]") && e.target.tagName !== "SELECT" && e.target.type !== "checkbox" && e.target.type !== "radio") this._applyField(b, e.target, refreshAll);
+      if (e.target.matches("[data-f]") && e.target.tagName !== "SELECT" && e.target.type !== "checkbox" && e.target.type !== "radio") onField(e.target);
     });
     body.addEventListener("change", (e) => {
-      if (e.target.matches("[data-f]")) this._applyField(b, e.target, refreshAll);
+      if (e.target.matches("[data-f]")) onField(e.target);
     });
   }
 
-  /** Lightweight refresh while typing: don't rebuild inputs (keeps focus), just the summary/footer. */
   _refreshEditorChrome() {
     const panel = this.shadowRoot.querySelector(".editor");
     const b = this._sel();
@@ -807,53 +570,6 @@ class CfChannelAdmin extends HTMLElement {
     panel.querySelector(".rev").disabled = !this._isDirty(b);
     panel.querySelector(".save").disabled = !this._anyDirty();
     this.shadowRoot.querySelector(".unsaved")?.classList.toggle("hidden", !this._anyDirty());
-  }
-
-  _applyField(b, el, refresh) {
-    const f = el.dataset.f;
-    const rec = (b.recurrence = b.recurrence || {});
-    let full = false;
-    switch (f) {
-      case "freq":
-        rec.frequency = el.value;
-        if (el.value === "weekly" && !rec.weekday) rec.weekday = "monday";
-        if (el.value === "monthly" && !rec.day_of_month) rec.day_of_month = 1;
-        if (el.value !== "weekly") delete rec.weekday;
-        if (el.value !== "monthly") delete rec.day_of_month;
-        full = true; break;
-      case "wd": rec.weekday = WEEKDAYS[Number(el.value)]; break;
-      case "dom": rec.day_of_month = Math.min(31, Math.max(1, Number(el.value) || 1)); break;
-      case "time": if (el.value) rec.time = el.value; break;
-      case "tz": rec.timezone = el.value.trim(); break;
-      case "duration": b.duration = Number(el.value) || 0; break;
-      case "anchor": b.rotation = { ...(b.rotation || { mode: "sequential" }), anchor_date: el.value }; break;
-      case "loop": b.rotation = { ...(b.rotation || { mode: "sequential" }), loop: el.checked }; break;
-      case "pack-mode":
-        if (!el.value) b.packing = { ...(b.packing || {}), enabled: false };
-        else b.packing = { on_unfit: "defer", minimum_remaining: 0, ...(b.packing || {}), enabled: true, mode: el.value };
-        full = true; break;
-      case "pack-unfit": b.packing = { ...b.packing, on_unfit: el.value }; break;
-      case "pack-min": b.packing = { ...b.packing, minimum_remaining: Math.max(0, Number(el.value) || 0) }; break;
-      case "pack-margin": b.packing = { ...b.packing, safety_margin: Math.max(0, Number(el.value) || 0) }; break;
-      case "pack-repeat": b.packing = { ...b.packing, allow_repeat_within_block: el.checked }; break;
-      case "b-mode":
-        b.boundary = el.value === "hard" ? { mode: "hard" } : { mode: el.value, max_delay: b.boundary?.max_delay ?? 300 };
-        full = true; break;
-      case "b-delay": b.boundary = { ...b.boundary, max_delay: Math.max(0, Number(el.value) || 0) }; break;
-      case "series": {
-        const oldTitle = this._seriesTitle(b.series_id);
-        b.series_id = el.value;
-        if (!b.title || b.title === oldTitle) b.title = this._seriesTitle(el.value);
-        full = true; break;
-      }
-      case "id": b.id = el.value.trim(); break;
-      case "title": b.title = el.value; break;
-      case "desc": b.description = el.value; break;
-      default: return;
-    }
-    // Drop packing sub-keys when the policy is off so the saved block stays minimal.
-    if (b.packing && b.packing.enabled === false) b.packing = { enabled: false };
-    refresh(full);
   }
 
   // ---------- block operations ----------
@@ -871,12 +587,11 @@ class CfChannelAdmin extends HTMLElement {
   }
 
   _duplicateBlock(b) {
-    const copy = { ...JSON.parse(JSON.stringify(stripLocal(b))), _uid: ++uidSeq, _new: true };
+    const copy = { ...JSON.parse(JSON.stringify(stripLocal(b))), _uid: nextUid(), _new: true };
     let n = 2;
     const base = String(b.id || "block").replace(/-copy(-\d+)?$/, "");
     while (this._blocks.some((x) => x.id === `${base}-copy${n > 2 ? `-${n}` : ""}`)) n++;
     copy.id = `${base}-copy${n > 2 ? `-${n}` : ""}`;
-    // Offset by the block's duration so the copy is visible rather than stacked.
     const t = parseHM(b.recurrence?.time) + Math.round((b.duration || 0) / 60);
     if (t < 1440) copy.recurrence.time = `${pad2(Math.floor(t / 60))}:${pad2(t % 60)}`;
     this._blocks.push(copy);
@@ -906,26 +621,10 @@ class CfChannelAdmin extends HTMLElement {
     this._renderEditor();
   }
 
-  _validate() {
-    const ids = new Set();
-    for (const b of this._blocks) {
-      if (!b.id) return `A block has no id (Metadata tab).`;
-      if (!/^[a-z0-9][a-z0-9-]*$/i.test(b.id)) return `Block id "${b.id}" may only contain letters, digits and dashes.`;
-      if (ids.has(b.id)) return `Two blocks share the id "${b.id}".`;
-      ids.add(b.id);
-      if (!b.series_id) return `Block "${b.id}" has no series.`;
-      if (!(b.duration > 0)) return `Block "${b.id}" needs a duration.`;
-      if (!/^\d{1,2}:\d{2}$/.test(b.recurrence?.time || "")) return `Block "${b.id}" needs a start time.`;
-      if (!b.recurrence?.timezone) return `Block "${b.id}" needs a timezone.`;
-      if (!b.rotation?.anchor_date) return `Block "${b.id}" needs a rotation anchor date (Block Settings).`;
-    }
-    return null;
-  }
-
   async _save() {
     const c = this._channel();
     if (!c) return;
-    const problem = this._validate();
+    const problem = validateBlocks(this._blocks);
     if (problem) { toast(problem, "danger"); return; }
     const keepId = this._sel()?.id;
     try {
@@ -938,38 +637,6 @@ class CfChannelAdmin extends HTMLElement {
     } catch (e) {
       toast(e.message, "danger");
     }
-  }
-
-  // ---------- catalog dialog ----------
-
-  _openCatalog() {
-    const c = this._channel();
-    if (!c) return;
-    const dlg = this.shadowRoot.querySelector(".catalog-dlg");
-    const selected = new Set(c.series_refs.map((r) => r.series_id).filter(Boolean));
-    const dangling = c.series_refs.some((r) => r.series_id && !r.known);
-    dlg.innerHTML = `
-      <div class="dlg-head"><h2>Channel catalog — ${escapeHtml(c.name)}</h2><button class="icon close" aria-label="Close">${icon("x", 17)}</button></div>
-      <div class="dlg-body">
-        <p class="hint-note">Series ticked here can be scheduled on this channel. Saving rewrites catalog.json's series list.</p>
-        ${dangling ? `<p class="warn-note">One or more existing refs point at a series id that no longer exists on disk -- saving will drop it.</p>` : ""}
-        <div class="search">${icon("search", 17)}<input class="cat-search" placeholder="Search all series…"></div>
-        <div class="cat-list">${this._series.map((s) => `
-          <label class="cat-item" data-t="${escapeHtml(s.title.toLowerCase())}"><input type="checkbox" value="${escapeHtml(s.id)}" ${selected.has(s.id) ? "checked" : ""}>${thumbHtml(s.thumbnail_url)}<span>${escapeHtml(s.title)} <span class="muted">· ${s.episode_count} ep</span></span></label>`).join("")}</div>
-        <div class="actions-row" style="justify-content:flex-end"><button class="cancel">Cancel</button><button class="primary save-cat">Save catalog</button></div>
-      </div>`;
-    dlg.querySelector(".close").addEventListener("click", () => dlg.close());
-    dlg.querySelector(".cancel").addEventListener("click", () => dlg.close());
-    dlg.querySelector(".cat-search").addEventListener("input", (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      dlg.querySelectorAll(".cat-item").forEach((i) => { i.style.display = !q || i.dataset.t.includes(q) ? "" : "none"; });
-    });
-    dlg.querySelector(".save-cat").addEventListener("click", async () => {
-      const ids = [...dlg.querySelectorAll("input[type=checkbox]:checked")].map((i) => i.value);
-      await this._saveCatalog(ids);
-      dlg.close();
-    });
-    dlg.showModal();
   }
 
   async _saveCatalog(ids) {
@@ -996,209 +663,6 @@ class CfChannelAdmin extends HTMLElement {
     if (!confirm(`Remove "${this._seriesTitle(id)}" from ${c.name}'s catalog?${used ? ` ${used} programming block${used === 1 ? " still uses" : "s still use"} it and will compile to nothing.` : ""}`)) return;
     await this._saveCatalog(c.series_refs.map((r) => r.series_id).filter((x) => x && x !== id));
   }
-
-  // ---------- publish dialog ----------
-
-  _openPublish() {
-    const c = this._channel();
-    if (!c) return;
-    const dlg = this.shadowRoot.querySelector(".publish-dlg");
-    dlg.innerHTML = `
-      <div class="dlg-head"><h2>Preview &amp; publish — ${escapeHtml(c.name)}</h2><button class="icon close" aria-label="Close">${icon("x", 17)}</button></div>
-      <div class="dlg-body">
-        ${this._anyDirty() ? `<p class="warn-note">You have unsaved grid changes. Publishing compiles the <b>saved</b> programming — save first.</p>` : ""}
-        ${!c.has_programming ? `<p class="warn-note">This channel has no programming.json yet -- save at least one block first.</p>` : ""}
-        <div class="pub-row">
-          <label class="field">Days<div class="field-value"><input type="number" class="pub-days" min="1" max="365" value="14"></div></label>
-          <label class="field">Window start<div class="field-value"><input type="date" class="pub-start"></div></label>
-          <label class="field">Window timezone<div class="field-value"><input class="pub-tz" value="${escapeHtml(this._blocks[0]?.recurrence?.timezone || "UTC")}"></div></label>
-        </div>
-        <div class="actions-row"><button class="pub-preview-btn">${icon("eye", 15)} Preview (dry run)</button><button class="pub-run-btn primary">${icon("cloudUp", 15)} Publish for real</button></div>
-        <pre class="output publish-output hidden"></pre>
-      </div>`;
-    dlg.querySelector(".close").addEventListener("click", () => dlg.close());
-    const run = async (dryRun) => {
-      if (!dryRun && !confirm(`Publish ${c.name}? This overwrites its schedule.json.`)) return;
-      const out = dlg.querySelector(".publish-output");
-      out.classList.remove("hidden");
-      out.textContent = "Running…";
-      try {
-        const opts = { dry_run: dryRun, days: Number(dlg.querySelector(".pub-days").value) || 14, window_timezone: dlg.querySelector(".pub-tz").value.trim() || "UTC" };
-        const start = dlg.querySelector(".pub-start").value;
-        if (start) opts.window_start = start;
-        const result = await channelAdminApi.publish(c.id, opts);
-        out.textContent = `exit code: ${result.exitCode}\n\n${result.stdout}${result.stderr ? `\n--- stderr ---\n${result.stderr}` : ""}`;
-        toast(result.exitCode === 0 ? (dryRun ? "Publish preview complete." : "Published.") : "Publish reported an error -- see output.", result.exitCode === 0 ? "good" : "danger");
-      } catch (e) {
-        out.textContent = e.message;
-        toast(e.message, "danger");
-      }
-    };
-    dlg.querySelector(".pub-preview-btn").addEventListener("click", () => run(true));
-    dlg.querySelector(".pub-run-btn").addEventListener("click", () => run(false));
-    dlg.showModal();
-  }
-
-  // ---------- continuity announcer dialog ----------
-
-  _openAnnouncer() {
-    this._renderAnnouncerDialog();
-    this.shadowRoot.querySelector(".announcer-dlg").showModal();
-  }
-
-  _renderAnnouncerDialog() {
-    const c = this._channel();
-    const dlg = this.shadowRoot.querySelector(".announcer-dlg");
-    if (!c) return;
-    dlg.innerHTML = `
-      <div class="dlg-head"><h2>Continuity announcer — ${escapeHtml(c.name)}</h2><button class="icon close" aria-label="Close">${icon("x", 17)}</button></div>
-      <div class="dlg-body">${this._announcerError && !this._announcer.has(c.id) ? `<div class="error">Could not load continuity announcer data: ${escapeHtml(this._announcerError)}</div>` : announcerSectionHtml(c.id, this._announcer.get(c.id))}</div>`;
-    dlg.querySelector(".close").addEventListener("click", () => dlg.close());
-    const section = dlg.querySelector(".announcer-section");
-    if (section) this._wireAnnouncerSection(section, c);
-  }
-
-  _readAnnouncerConfig(section) {
-    const q = (sel) => section.querySelector(sel);
-    const types = Array.from(section.querySelectorAll(".an-type-input:checked")).map((i) => i.value);
-    return {
-      enabled: q(".an-enabled").checked,
-      voice: q(".an-voice").value.trim(),
-      speed: Number(q(".an-speed").value) || 1.0,
-      language: q(".an-language").value.trim(),
-      style: q(".an-style").value,
-      tone: q(".an-tone").value,
-      targetDuration: Number(q(".an-duration").value) || 12,
-      types,
-      consecutiveSameSeries: q(".an-suppress").value,
-      writer: { provider: q(".an-writer-provider").value, model: q(".an-writer-model").value.trim() || "sonnet" },
-      // Deliberately no `tts` key here -- it's a deployment-level setting
-      // (which Kokoro server/provider), not edited from this UI; omitting
-      // it tells server/announcer-admin.php to leave whatever this
-      // channel's announcer.json already has for it completely untouched
-      // (see that file's save_config/announcer_admin_normalize_config()).
-    };
-  }
-
-  _wireAnnouncerSection(section, c) {
-    const channelId = c.id;
-    const output = section.querySelector(".an-output");
-    const showOutput = (text) => {
-      output.classList.remove("hidden");
-      output.textContent = text;
-    };
-
-    section.querySelector(".an-save-btn").addEventListener("click", async () => {
-      try {
-        const config = this._readAnnouncerConfig(section);
-        await announcerAdminApi.saveConfig(channelId, config);
-        toast(`Saved continuity announcer config for ${channelId}.`, "good");
-        this._reloadAnnouncer();
-      } catch (e) {
-        toast(e.message, "danger");
-      }
-    });
-
-    section.querySelector(".an-voices-btn").addEventListener("click", async () => {
-      try {
-        const { voices, error } = await announcerAdminApi.voices(channelId);
-        const datalist = section.querySelector(`#an-voices-${cssEscape(channelId)}`) || section.querySelector("datalist");
-        datalist.innerHTML = voices.map((v) => `<option value="${escapeHtml(v)}"></option>`).join("");
-        if (voices.length) toast(`Loaded ${voices.length} voice(s) from Kokoro.`, "good");
-        else toast(error ? `Could not reach Kokoro: ${error}` : "Kokoro reported no voices.", "danger");
-      } catch (e) {
-        toast(e.message, "danger");
-      }
-    });
-
-    section.querySelector(".an-preview-btn").addEventListener("click", async () => {
-      const voice = section.querySelector(".an-voice").value.trim();
-      if (!voice) { toast("Enter a voice first.", "danger"); return; }
-      try {
-        const { url } = await announcerAdminApi.previewVoice(channelId, voice);
-        const audio = section.querySelector(".an-preview-audio");
-        audio.hidden = false;
-        audio.src = appMediaUrl(url);
-        audio.play?.().catch(() => { /* autoplay refused -- the visible controls still let the editor hit play */ });
-      } catch (e) {
-        toast(e.message, "danger");
-      }
-    });
-
-    section.querySelector(".an-generate-btn").addEventListener("click", async () => {
-      showOutput("Enqueuing…");
-      try {
-        const result = await announcerAdminApi.generateQueue(channelId);
-        showOutput(`exit code: ${result.exitCode}\n\n${result.stdout}${result.stderr ? `\n--- stderr ---\n${result.stderr}` : ""}`);
-        toast("Missing announcements enqueued -- run announce-worker.php to process them.", "good");
-      } catch (e) {
-        showOutput(e.message);
-        toast(e.message, "danger");
-      }
-    });
-
-    section.querySelectorAll(".an-regen-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const transitionId = btn.dataset.transition;
-        if (!transitionId) return;
-        showOutput(`Regenerating ${transitionId}…`);
-        btn.disabled = true;
-        try {
-          const result = await announcerAdminApi.regenerate(channelId, transitionId, { force: true });
-          showOutput(`exit code: ${result.exitCode}\n\n${result.stdout}${result.stderr ? `\n--- stderr ---\n${result.stderr}` : ""}`);
-          toast(result.exitCode === 0 ? `Regenerated ${transitionId}.` : `Regeneration reported an error for ${transitionId}.`, result.exitCode === 0 ? "good" : "danger");
-          this._reloadAnnouncer();
-        } catch (e) {
-          showOutput(e.message);
-          toast(e.message, "danger");
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-
-    section.querySelectorAll(".an-edit-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const row = btn.closest(".an-row");
-        const textEl = row.querySelector(".an-row-text");
-        const hash = btn.dataset.hash;
-        if (!hash) { toast("This entry has no script hash to approve against.", "danger"); return; }
-        if (row.querySelector(".an-edit-save")) return; // already editing
-        const original = textEl.textContent;
-        textEl.innerHTML = `<textarea class="an-edit-input">${escapeHtml(original)}</textarea>`;
-        btn.textContent = "Cancel";
-        const saveBtn = document.createElement("button");
-        saveBtn.className = "an-edit-save ghost";
-        saveBtn.textContent = "Approve";
-        btn.after(saveBtn);
-
-        const cancel = () => {
-          textEl.textContent = original;
-          btn.textContent = "Edit";
-          saveBtn.remove();
-          btn.removeEventListener("click", cancelHandler);
-        };
-        const cancelHandler = () => cancel();
-        btn.addEventListener("click", cancelHandler, { once: true });
-
-        saveBtn.addEventListener("click", async () => {
-          const text = row.querySelector(".an-edit-input").value.trim();
-          if (!text) { toast("Text cannot be empty.", "danger"); return; }
-          try {
-            await announcerAdminApi.approveScript(channelId, hash, text);
-            toast("Approved -- this wording will not be overwritten by routine regeneration.", "good");
-            this._reloadAnnouncer();
-          } catch (e) {
-            toast(e.message, "danger");
-          }
-        });
-      });
-    });
-  }
-}
-
-function cssEscape(s) {
-  return String(s).replace(/["\\]/g, "\\$&");
 }
 
 customElements.define("cf-channel-admin", CfChannelAdmin);

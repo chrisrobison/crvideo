@@ -97,14 +97,14 @@ class CfDetailsPanel extends HTMLElement {
     if (this._tab === "details") {
       body.innerHTML = `
         <div class="header-row">
-          <div class="thumb" data-type="${b.type}">${escapeHtml(b.type.toUpperCase())}</div>
+          <div class="thumb" data-type="${escapeHtml(b.type)}">${escapeHtml(b.type.toUpperCase())}</div>
           <div class="title-block">
             <div class="title-row">
               <span class="title-text"></span>
               <button class="edit-btn" title="Rename">✎</button>
             </div>
             <div class="meta-row">
-              <span class="badge" data-tone="${b.type}">${b.type.toUpperCase()}</span>
+              <span class="badge" data-tone="${escapeHtml(b.type)}">${escapeHtml(b.type.toUpperCase())}</span>
               <span class="muted">${fmtHMS(b.end - b.start)}</span>
             </div>
           </div>

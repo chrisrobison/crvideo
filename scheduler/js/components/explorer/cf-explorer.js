@@ -7,7 +7,7 @@
 import { explorerStore as store } from "./explorer-store.js";
 import { TOPICS, subscribe } from "../../../../js/bus.js";
 import { routeCrumbs } from "./explorer-route.js";
-import { esc, explorerCSS, icons, fmtDateTime, toInputs, fromInputs, tzName, titleCase } from "./explorer-ui.js";
+import { esc, explorerCSS, icons, fmtDateTime, toInputs, fromInputs, tzName, titleCase, wireThumbFallbacks } from "./explorer-ui.js";
 import { renderSearchView, docKey } from "./explorer-search.js";
 import "./explorer-browser.js";
 import "./explorer-inspector.js";
@@ -57,6 +57,7 @@ class CfExplorer extends HTMLElement {
         <explorer-inspector></explorer-inspector>
       </div>`;
     const root = this.shadowRoot;
+    wireThumbFallbacks(root);
     this.$ = (s) => root.querySelector(s);
     this.browser = this.$("explorer-browser");
     this.inspector = this.$("explorer-inspector");

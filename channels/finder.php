@@ -37,12 +37,12 @@ if (isset($_GET['show'])) {
 
 $cacheDir = __DIR__ . '/finder/.cache';
 $cacheFile = $cacheDir . '/index.json';
-$sourceMtime = $builder->sourceMtime();
+$fingerprint = $builder->sourceFingerprint();
 
 $cached = @file_get_contents($cacheFile);
 if ($cached !== false) {
     $decoded = json_decode($cached, true);
-    if (is_array($decoded) && ($decoded['source_mtime'] ?? -1) >= $sourceMtime) {
+    if (is_array($decoded) && ($decoded['source_fingerprint'] ?? null) === $fingerprint) {
         echo $cached;
         exit;
     }

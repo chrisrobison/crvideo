@@ -44,6 +44,8 @@ declare(strict_types=1);
 // records after a retention window lets a future run reconsider a
 // scriptHash instead of being permanently blocked by ancient history.
 
+require_once dirname(__DIR__, 3) . '/server/lib/JsonFile.php';
+
 final class AnnouncerGc
 {
     /**
@@ -72,72 +74,100 @@ final class AnnouncerGc
             'errors' => [],
         ];
 
-        $manifest = AnnouncementManifestWriter::read("$channelDir/announcements.json");
-        $liveAudio = [];
-        $liveScripts = [];
-        foreach ($manifest['announcements'] as $record) {
-            if (is_array($record)) {
-                if (is_string($record['audioHash'] ?? null)) {
-                    $liveAudio[$record['audioHash']] = true;
+        $manifestPath = AnnouncementManifestWriter::path($channelDir);
+        return JsonFile::withLock($manifestPath . '.lock', static function () use (
+            $channelId, $channelDir, $mediaDir, $graceSeconds, $jobRetentionSeconds, $dryRun, $manifestPath, $result
+        ): array {
+            $manifest = AnnouncementManifestWriter::read($manifestPath);
+            $liveAudio = [];
+            $liveScripts = [];
+            foreach ($manifest['announcements'] as $record) {
+                if (is_array($record)) {
+                    if (is_string($record['audioHash'] ?? null)) {
+                        $liveAudio[$record['audioHash']] = true;
+                    }
+                    if (is_string($record['scriptHash'] ?? null)) {
+                        $liveScripts[$record['scriptHash']] = true;
+                    }
                 }
-                if (is_string($record['scriptHash'] ?? null)) {
-                    $liveScripts[$record['scriptHash']] = true;
+            }
+
+            // Preserve scripts/audio referenced by pending or running jobs.
+            foreach (['pending', 'running'] as $state) {
+                foreach (self::listHashFiles("$channelDir/.announcer/jobs/$state", 'json') as $path) {
+                    $payload = JsonFile::read($path);
+                    if (!is_array($payload)) {
+                        continue;
+                    }
+                    if (is_string($payload['scriptHash'] ?? null)) {
+                        $liveScripts[$payload['scriptHash']] = true;
+                    }
+                    if (is_string($payload['audioHash'] ?? null)) {
+                        $liveAudio[$payload['audioHash']] = true;
+                    }
                 }
             }
-        }
 
-        $now = time();
+            $now = time();
 
-        // Audio cache: media/announcements/<channelId>/<audioHash>.mp3
-        foreach (self::listHashFiles($mediaDir, 'mp3') as $hash => $path) {
-            if (isset($liveAudio[$hash])) {
-                continue;
-            }
-            if ($now - self::safeMtime($path) < $graceSeconds) {
-                continue; // too recent to be sure it isn't an in-flight write
-            }
-            $size = @filesize($path) ?: 0;
-            if ($dryRun || self::remove($path)) {
-                $result['audioRemoved'][] = $path;
-                $result['audioBytes'] += $size;
-            } else {
-                $result['errors'][] = "failed to remove $path";
-            }
-        }
-
-        // Script cache: channels/<id>/.announcer/scripts/<scriptHash>.json
-        $scriptsDir = ScriptCache::dirFor($channelDir);
-        foreach (self::listHashFiles($scriptsDir, 'json') as $hash => $path) {
-            if (isset($liveScripts[$hash])) {
-                continue;
-            }
-            if ($now - self::safeMtime($path) < $graceSeconds) {
-                continue;
-            }
-            if ($dryRun || self::remove($path)) {
-                $result['scriptsRemoved'][] = $path;
-            } else {
-                $result['errors'][] = "failed to remove $path";
-            }
-        }
-
-        // Job-queue history: channels/<id>/.announcer/jobs/{done,error}/<hash>.json
-        // -- age-based only, not keyed off the live set (see class docblock).
-        foreach (['done', 'error'] as $state) {
-            $dir = "$channelDir/.announcer/jobs/$state";
-            foreach (self::listHashFiles($dir, 'json') as $hash => $path) {
-                if ($now - self::safeMtime($path) < $jobRetentionSeconds) {
+            // Audio cache: media/announcements/<channelId>/<audioHash>.mp3
+            foreach (self::listHashFiles($mediaDir, 'mp3') as $hash => $path) {
+                if (isset($liveAudio[$hash])) {
                     continue;
                 }
+                $mtime = self::safeMtime($path);
+                if ($mtime === null || $now - $mtime < $graceSeconds) {
+                    continue; // unreadable mtime or too recent to be sure it isn't an in-flight write
+                }
+                $size = @filesize($path) ?: 0;
                 if ($dryRun || self::remove($path)) {
-                    $result['jobsRemoved'][] = $path;
+                    $result['audioRemoved'][] = $path;
+                    $result['audioBytes'] += $size;
                 } else {
                     $result['errors'][] = "failed to remove $path";
                 }
             }
-        }
 
-        return $result;
+            // Script cache: channels/<id>/.announcer/scripts/<scriptHash>.json
+            $scriptsDir = ScriptCache::dirFor($channelDir);
+            foreach (self::listHashFiles($scriptsDir, 'json') as $hash => $path) {
+                if (isset($liveScripts[$hash])) {
+                    continue;
+                }
+                $entry = JsonFile::read($path);
+                if (!empty($entry['approved'])) {
+                    continue; // human-approved scripts are never swept by GC
+                }
+                $mtime = self::safeMtime($path);
+                if ($mtime === null || $now - $mtime < $graceSeconds) {
+                    continue;
+                }
+                if ($dryRun || self::remove($path)) {
+                    $result['scriptsRemoved'][] = $path;
+                } else {
+                    $result['errors'][] = "failed to remove $path";
+                }
+            }
+
+            // Job-queue history: channels/<id>/.announcer/jobs/{done,error}/<hash>.json
+            // -- age-based only, not keyed off the live set (see class docblock).
+            foreach (['done', 'error'] as $state) {
+                $dir = "$channelDir/.announcer/jobs/$state";
+                foreach (self::listHashFiles($dir, 'json') as $path) {
+                    $mtime = self::safeMtime($path);
+                    if ($mtime === null || $now - $mtime < $jobRetentionSeconds) {
+                        continue;
+                    }
+                    if ($dryRun || self::remove($path)) {
+                        $result['jobsRemoved'][] = $path;
+                    } else {
+                        $result['errors'][] = "failed to remove $path";
+                    }
+                }
+            }
+
+            return $result;
+        });
     }
 
     /** @return array<string,string> hash (lowercase hex, no extension) => absolute path.
@@ -158,10 +188,10 @@ final class AnnouncerGc
         return $out;
     }
 
-    private static function safeMtime(string $path): int
+    private static function safeMtime(string $path): ?int
     {
         $mtime = @filemtime($path);
-        return $mtime !== false ? $mtime : 0;
+        return $mtime !== false ? $mtime : null;
     }
 
     private static function remove(string $path): bool

@@ -44,6 +44,8 @@ declare(strict_types=1);
 // refresh, at source.license -- for a human editor (or a later editorial
 // pass) to read and decide, never for this code to decide for them.
 
+require_once dirname(__DIR__, 2) . '/server/lib/SeriesMerger.php';
+
 final class IaSeriesBuilder
 {
     /**
@@ -66,44 +68,19 @@ final class IaSeriesBuilder
     ): array {
         $summary = ['added' => [], 'updated' => [], 'unavailable' => [], 'unchanged' => [], 'warnings' => []];
 
-        $series = $existingSeries ?? $seriesDefaults;
-        if (!isset($series['episodes']) || !is_array($series['episodes'])) {
-            $series['episodes'] = [];
-        }
+        $series = SeriesMerger::initialize($existingSeries, $seriesDefaults, ['provider', 'query', 'collection']);
 
-        foreach (['title', 'description', 'thumbnail_url', 'logo_url', 'creator', 'year'] as $field) {
-            if (($series[$field] ?? null) === null && ($seriesDefaults[$field] ?? null) !== null) {
-                $series[$field] = $seriesDefaults[$field];
-            }
-        }
-        $series['source'] = is_array($series['source'] ?? null) ? $series['source'] : [];
-        foreach (['provider', 'query', 'collection'] as $field) {
-            if (($series['source'][$field] ?? null) === null && ($seriesDefaults['source'][$field] ?? null) !== null) {
-                $series['source'][$field] = $seriesDefaults['source'][$field];
-            }
-        }
+        $existingByKey = SeriesMerger::indexEpisodes(
+            $series['episodes'],
+            static function (array $ep): ?string {
+                $identifier = $ep['source']['identifier'] ?? null;
+                $partIndex = $ep['source']['part_index'] ?? 1;
+                return is_string($identifier) && $identifier !== '' ? $identifier . '#' . (int) $partIndex : null;
+            },
+            $summary['warnings'],
+        );
 
-        $existingByKey = [];
-        foreach ($series['episodes'] as $i => $ep) {
-            $identifier = $ep['source']['identifier'] ?? null;
-            $partIndex = $ep['source']['part_index'] ?? 1;
-            if (!is_string($identifier) || $identifier === '') {
-                continue;
-            }
-            $key = $identifier . '#' . (int) $partIndex;
-            if (isset($existingByKey[$key])) {
-                $summary['warnings'][] = "series.json already contained more than one episode for \"$key\"; only the first is updated.";
-                continue;
-            }
-            $existingByKey[$key] = $i;
-        }
-
-        $maxEpisodeNumber = 0;
-        foreach ($series['episodes'] as $ep) {
-            if (is_int($ep['episode_number'] ?? null)) {
-                $maxEpisodeNumber = max($maxEpisodeNumber, $ep['episode_number']);
-            }
-        }
+        $maxEpisodeNumber = SeriesMerger::maxEpisodeNumber($series['episodes']);
 
         // ---- pass 1: refresh source-reported fields on episodes we already know ----
         foreach ($resolvedByIdentifier as $identifier => $parts) {
@@ -188,10 +165,7 @@ final class IaSeriesBuilder
             }
         }
 
-        if (!empty($series['episodes']) && is_string($series['_note'] ?? null)
-            && str_contains($series['_note'], 'STRUCTURAL PLACEHOLDER')) {
-            unset($series['_note']);
-        }
+        SeriesMerger::stripPlaceholderNote($series);
 
         return ['series' => $series, 'summary' => $summary];
     }

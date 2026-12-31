@@ -36,9 +36,9 @@ final class YouTubeIso8601Duration
         if (!preg_match(self::PATTERN, $trimmed, $m)) {
             return null;
         }
-        // A bare "P" (no date or time component at all) matched everything
+        // A bare "P" or "PT" (no date or time component at all) matched everything
         // as empty groups -- that's not a valid duration, not "0 seconds".
-        if ($trimmed === 'P') {
+        if ($trimmed === 'P' || $trimmed === 'PT') {
             return null;
         }
         $years = (float) ($m[1] ?? 0);

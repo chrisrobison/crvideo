@@ -8,6 +8,8 @@ const { say, run } = statusLine();
 const request = api("../api/auth.php?action=session");
 const $ = (id) => document.getElementById(id);
 let names = new Map();
+let catalogReqId = 0;
+let searchTimer = 0;
 
 /** Starts from what the viewer sees now the first time they change something. */
 async function current() {
@@ -26,6 +28,17 @@ const button = (label, onClick, ariaLabel) =>
 
 async function renderMine() {
   const lineup = await current();
+  const missingShared = lineup.channels.filter((id) => !names.has(id) && /^t-[0-9a-f]{32}$/.test(id));
+  if (missingShared.length) {
+    await Promise.allSettled(missingShared.map(async (id) => {
+      try {
+        const res = await fetch(`../view.php/${id.slice(2)}/channels/c/meta.json`);
+        if (!res.ok) return;
+        const meta = await res.json();
+        if (meta?.name) names.set(id, meta.name);
+      } catch { /* fall through to unavailable label */ }
+    }));
+  }
   for (const id of lineup.channels) if (!names.has(id)) names.set(id, "Unavailable channel");
   const rows = lineup.channels.map((id, i) => {
     const name = names.get(id);
@@ -75,15 +88,20 @@ function card(channel, inLineup) {
 }
 
 async function renderCatalog() {
+  const reqId = ++catalogReqId;
+  const rawQuery = $("q").value;
+  const rawCategory = $("category").value;
   const [house, data] = await Promise.all([
     listHouseChannels(),
-    request(`../api/catalog.php?q=${encodeURIComponent($("q").value)}&category=${encodeURIComponent($("category").value)}`)
+    request(`../api/catalog.php?q=${encodeURIComponent(rawQuery)}&category=${encodeURIComponent(rawCategory)}`)
       .catch(() => ({ channels: [], categories: [], featured: [], recent: [], bundles: [] })),
   ]);
+  if (reqId !== catalogReqId) return;
   const lineup = new Set((await current()).channels);
+  if (reqId !== catalogReqId) return;
   const mark = (c) => `${data.featured.includes(c.id) ? "Featured" : data.recent.includes(c.id) ? "Recently added" : ""}`;
-  const query = $("q").value.trim().toLowerCase();
-  const ours = $("category").value ? [] : house
+  const query = rawQuery.trim().toLowerCase();
+  const ours = rawCategory ? [] : house
     .map((c) => ({ id: c.id, name: c.name, programmer: "CURTV", description: c.description || "", editorial_statement: "", category: "", tags: [], logo: c.logo ? `${c.id}/${c.logo}` : null }))
     .filter((c) => !query || `${c.name} ${c.description}`.toLowerCase().includes(query));
   const shared = data.channels.map((c) => ({ ...c, id: c.watch_key, featuredId: c.id, logo: c.logo ? `../${c.logo}` : null,
@@ -108,6 +126,9 @@ async function start() {
   await renderCatalog();
 }
 
-$("q").oninput = () => run(renderCatalog);
+$("q").oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => run(renderCatalog), 200);
+};
 $("category").onchange = () => run(renderCatalog);
 run(start);

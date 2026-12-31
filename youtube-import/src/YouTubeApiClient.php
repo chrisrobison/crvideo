@@ -120,7 +120,14 @@ final class YouTubeApiClient
     {
         $out = [];
         $pageToken = null;
+        $seenTokens = [];
+        $pages = 0;
+        $maxPages = 100;
         do {
+            if (++$pages > $maxPages) {
+                $this->log("playlistItems pagination capped at $maxPages pages.");
+                break;
+            }
             $params = ['part' => 'contentDetails', 'playlistId' => $playlistId, 'maxResults' => self::PAGE_SIZE];
             if ($pageToken !== null) {
                 $params['pageToken'] = $pageToken;
@@ -136,7 +143,15 @@ final class YouTubeApiClient
                     return $out;
                 }
             }
-            $pageToken = is_string($data['nextPageToken'] ?? null) ? $data['nextPageToken'] : null;
+            $next = is_string($data['nextPageToken'] ?? null) && $data['nextPageToken'] !== '' ? $data['nextPageToken'] : null;
+            if ($next !== null && isset($seenTokens[$next])) {
+                $this->log("playlistItems repeated nextPageToken; stopping pagination.");
+                break;
+            }
+            if ($next !== null) {
+                $seenTokens[$next] = true;
+            }
+            $pageToken = $next;
             $this->log("playlistItems page fetched: " . count($data['items'] ?? []) . ' item(s)' . ($pageToken ? ', more to follow' : ''));
         } while ($pageToken !== null);
 
@@ -175,7 +190,6 @@ final class YouTubeApiClient
     /** @return array<string,mixed> decoded JSON body */
     private function get(string $path, array $params): array
     {
-        $params['key'] = $this->apiKey;
         $url = self::BASE . $path . '?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
         $client = $this->httpClient ?? $this->realHttpClient();
         return $this->requestWithRetry($url, $client);
@@ -247,9 +261,12 @@ final class YouTubeApiClient
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => $timeoutSeconds,
-                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_FOLLOWLOCATION => false,
                 CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
-                CURLOPT_HTTPHEADER => ['Accept: application/json'],
+                CURLOPT_HTTPHEADER => [
+                    'Accept: application/json',
+                    'X-Goog-Api-Key: ' . $this->apiKey,
+                ],
                 CURLOPT_USERAGENT => 'curtv-youtube-import/1.0',
             ]);
             $body = curl_exec($ch);

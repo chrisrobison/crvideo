@@ -18,11 +18,11 @@
 import { baseComponentCSS, escapeHtml, toast } from "../utils.js";
 import { seriesAdminApi, explorerAdminApi } from "../admin-api.js";
 import { TOPICS, subscribe } from "../../../js/bus.js";
-import { icon, uiKitCSS, thumbHtml, wireMenus } from "./ui-kit.js";
+import { icon, uiKitCSS, thumbHtml, wireMenus, safeHttpUrl, wireImgFallback } from "./ui-kit.js";
 
 const STATUS_VALUES = ["candidate", "approved", "rejected", "disabled"];
 const STATUS_LABEL = { candidate: "Candidate", approved: "Approved", rejected: "Rejected", disabled: "Disabled" };
-const RIGHTS_VALUES = ["unverified", "creator_permission", "licensed", "public_domain", "restricted"];
+const RIGHTS_VALUES = ["unverified", "own_work", "creator_permission", "licensed", "public_domain", "restricted"];
 const PAGE_SIZE = 10;
 
 /** m:ss, or h:mm:ss from an hour up -- the compact form the mockups use. */
@@ -40,7 +40,11 @@ function fmtDate(iso) {
 
 function counts(s) {
   const c = { approved: 0, candidate: 0, rejected: 0, disabled: 0 };
-  for (const ep of s.episodes) c[ep.status] = (c[ep.status] || 0) + 1;
+  if (Array.isArray(s?.episodes)) {
+    for (const ep of s.episodes) c[ep.status] = (c[ep.status] || 0) + 1;
+  } else if (s?.status_counts && typeof s.status_counts === "object") {
+    for (const k of Object.keys(c)) c[k] = Number(s.status_counts[k]) || 0;
+  }
   return c;
 }
 
@@ -59,7 +63,8 @@ function epLabel(ep, i) {
 
 /** An embeddable player URL for an episode, or null when the source has none. */
 function embedUrl(ep) {
-  const url = ep.source?.url || "";
+  const url = safeHttpUrl(ep.source?.url);
+  if (!url) return null;
   let m = url.match(/[?&]v=([\w-]{6,})/) || url.match(/youtu\.be\/([\w-]{6,})/);
   if (m && ep.source?.provider === "youtube") return `https://www.youtube-nocookie.com/embed/${m[1]}?autoplay=1&rel=0`;
   m = url.match(/archive\.org\/details\/([^/?#]+)/);
@@ -75,7 +80,10 @@ class CfSeriesAdmin extends HTMLElement {
     this._error = null;
     this._busy = new Set();
     this._output = new Map(); // series id -> last CLI output text
-    this._descs = new Map(); // series id -> Map(episode id -> description)
+    this._details = new Map(); // series id -> full explorer-admin series detail
+    this._detailGen = 0;
+    this._detailLoading = null;
+    this._detailError = null;
     this._selSeries = null;
     this._selEp = null;
     this._chip = "all";
@@ -95,6 +103,7 @@ class CfSeriesAdmin extends HTMLElement {
     if (!this.shadowRoot) {
       this.attachShadow({ mode: "open" });
       this._render();
+      wireImgFallback(this.shadowRoot);
     }
     // Explorer hand-off: reveal a series/episode. Pure navigation -- never edits anything.
     subscribe(TOPICS.SERIES_REVIEW_OPEN, ({ data }) => {
@@ -114,28 +123,27 @@ class CfSeriesAdmin extends HTMLElement {
     if (!s) return;
     this._pendingFocus = null;
     this._chip = "all"; this._libSearch = ""; this._epSearch = ""; this._epStatus = "all"; this._tab = "episodes";
-    this._selectSeries(s.id, { keepPage: true });
-    if (f.episodeId) {
-      const list = this._filteredEpisodes(s);
-      const idx = list.findIndex((e) => e.id === f.episodeId);
-      if (idx >= 0) { this._page = Math.floor(idx / PAGE_SIZE); this._selEp = f.episodeId; }
-    }
+    this._selectSeries(s.id, { keepPage: true, targetEpisodeId: f.episodeId });
     this._renderAll();
     this.shadowRoot.querySelector(`.series-row[data-id="${cssEscape(s.id)}"]`)?.scrollIntoView({ block: "nearest" });
-    this.shadowRoot.querySelector(`.ep-row[data-ep="${cssEscape(f.episodeId || "")}"]`)?.scrollIntoView({ block: "nearest" });
+    if (f.episodeId) {
+      this.shadowRoot.querySelector(`.ep-row[data-ep="${cssEscape(f.episodeId)}"]`)?.scrollIntoView({ block: "nearest" });
+    }
   }
 
   async reload() {
     this._loading = true;
     this._error = null;
+    this._details.clear();
+    this._detailError = null;
     this._renderAll();
     try {
-      this._series = await seriesAdminApi.list();
+      this._series = await explorerAdminApi.seriesIndex();
       if (!this._selSeries || !this._series.some((s) => s.id === this._selSeries)) {
         const first = this._series.find((s) => counts(s).candidate > 0) || this._series[0];
         if (first) this._selectSeries(first.id);
       } else {
-        this._loadDescs(this._selSeries);
+        this._ensureDetail(this._selSeries);
       }
     } catch (e) {
       this._error = e.message;
@@ -145,30 +153,68 @@ class CfSeriesAdmin extends HTMLElement {
     this._applyFocus();
   }
 
-  _selectSeries(id, { keepPage = false } = {}) {
+  _selectSeries(id, { keepPage = false, targetEpisodeId = null } = {}) {
     this._selSeries = id;
     if (!keepPage) this._page = 0;
     this._checked.clear();
     this._playing = false;
-    const s = this._current();
-    const list = s ? this._filteredEpisodes(s) : [];
-    this._selEp = list[0]?.id ?? null;
-    if (s) this._loadDescs(id);
+    this._detailError = null;
+    const cached = this._details.get(id);
+    if (cached) {
+      const list = this._filteredEpisodes(cached);
+      if (targetEpisodeId) {
+        const idx = list.findIndex((e) => e.id === targetEpisodeId);
+        if (idx >= 0) { this._page = Math.floor(idx / PAGE_SIZE); this._selEp = targetEpisodeId; }
+        else this._selEp = list[0]?.id ?? null;
+      } else {
+        this._selEp = list[0]?.id ?? null;
+      }
+    } else {
+      this._selEp = targetEpisodeId || null;
+      this._ensureDetail(id, targetEpisodeId);
+    }
   }
 
-  async _loadDescs(id) {
-    if (this._descs.has(id)) return;
-    this._descs.set(id, new Map());
+  async _ensureDetail(id, targetEpisodeId = null) {
+    if (!id) return;
+    if (this._details.has(id)) return;
+    const gen = ++this._detailGen;
+    this._detailLoading = id;
+    this._detailError = null;
     try {
       const full = await explorerAdminApi.series(id);
-      this._descs.set(id, new Map((full.episodes || []).map((e) => [e.id, e.description || ""])));
-      if (this._selSeries === id) { this._renderEpisodes(); this._renderDetail(); }
-    } catch { /* descriptions are optional garnish; the review works without them */ }
+      if (gen !== this._detailGen || this._selSeries !== id) return;
+      this._details.set(id, full);
+      const list = this._filteredEpisodes(full);
+      if (targetEpisodeId) {
+        const idx = list.findIndex((e) => e.id === targetEpisodeId);
+        if (idx >= 0) { this._page = Math.floor(idx / PAGE_SIZE); this._selEp = targetEpisodeId; }
+        else if (!this._selEp || !list.some((e) => e.id === this._selEp)) this._selEp = list[0]?.id ?? null;
+      } else if (!this._selEp || !list.some((e) => e.id === this._selEp)) {
+        this._selEp = list[0]?.id ?? null;
+      }
+    } catch (e) {
+      if (gen !== this._detailGen || this._selSeries !== id) return;
+      this._detailError = e.message;
+    } finally {
+      if (gen === this._detailGen) this._detailLoading = null;
+    }
+    if (gen === this._detailGen && this._selSeries === id) {
+      this._renderCenter();
+      this._renderDetail();
+      if (targetEpisodeId) {
+        this.shadowRoot.querySelector(`.ep-row[data-ep="${cssEscape(targetEpisodeId)}"]`)?.scrollIntoView({ block: "nearest" });
+      }
+    }
   }
 
-  _current() { return this._series.find((s) => s.id === this._selSeries) || null; }
+  _current() {
+    if (!this._selSeries) return null;
+    return this._details.get(this._selSeries) || this._series.find((s) => s.id === this._selSeries) || null;
+  }
 
   _filteredEpisodes(s) {
+    if (!Array.isArray(s?.episodes)) return [];
     const q = this._epSearch.trim().toLowerCase();
     let list = s.episodes.map((e, i) => ({ e, i }));
     if (this._epStatus !== "all") list = list.filter(({ e }) => e.status === this._epStatus);
@@ -449,7 +495,10 @@ class CfSeriesAdmin extends HTMLElement {
       const act = e.target.closest("[data-act]")?.dataset.act;
       if (act === "refresh-preview") this._runRefresh(s.id, true);
       if (act === "refresh-run") this._runRefresh(s.id, false);
-      if (act === "open-source") window.open(s.source.channel_url, "_blank", "noopener");
+      if (act === "open-source") {
+        const u = safeHttpUrl(s.source?.channel_url);
+        if (u) window.open(u, "_blank", "noopener");
+      }
     });
     center.querySelector(".ep-search").addEventListener("input", (e) => { this._epSearch = e.target.value; this._page = 0; this._renderEpisodes(); });
     center.querySelector(".ep-status").addEventListener("change", (e) => { this._epStatus = e.target.value; this._page = 0; this._renderEpisodes(); });
@@ -471,13 +520,19 @@ class CfSeriesAdmin extends HTMLElement {
     const s = this._current();
     const listEl = root.querySelector(".ep-list");
     if (!s || !listEl) return;
+    if (!Array.isArray(s.episodes)) {
+      listEl.innerHTML = this._detailError
+        ? `<div class="error">Could not load episodes: ${escapeHtml(this._detailError)}</div>`
+        : `<div class="empty">Loading episodes…</div>`;
+      root.querySelector(".bulk").innerHTML = "";
+      return;
+    }
     const list = this._filteredEpisodes(s);
     const pages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
     this._page = Math.min(this._page, pages - 1);
     const slice = list.slice(this._page * PAGE_SIZE, this._page * PAGE_SIZE + PAGE_SIZE);
-    const descs = this._descs.get(s.id);
     listEl.innerHTML = slice.length ? slice.map((ep) => {
-      const desc = descs?.get(ep.id)?.replace(/\s+/g, " ").trim() || "";
+      const desc = String(ep.description || "").replace(/\s+/g, " ").trim();
       return `
       <div class="ep-row ${ep.id === this._selEp ? "on" : ""}" data-ep="${escapeHtml(ep.id)}">
         <input type="checkbox" class="ep-check" ${this._checked.has(ep.id) ? "checked" : ""} aria-label="Select episode">
@@ -487,7 +542,7 @@ class CfSeriesAdmin extends HTMLElement {
           <div class="ep-desc">${escapeHtml(desc || ep.rights?.notes || `${fmtDate(ep.published_at)} · ${ep.source?.provider || "unknown"}`)}</div>
         </div>
         ${ep.source?.availability && ep.source.availability !== "available" ? `<span class="pill" data-tone="warn" title="Source availability">${escapeHtml(ep.source.availability)}</span>` : ""}
-        <span class="pill" data-tone="${ep.status}">${STATUS_LABEL[ep.status] || escapeHtml(ep.status)}</span>
+        <span class="pill" data-tone="${escapeHtml(ep.status)}">${STATUS_LABEL[ep.status] || escapeHtml(ep.status)}</span>
         <div class="menu row-menu"><button class="icon" aria-label="Episode actions">${icon("more", 18)}</button>
           <div class="menu-pop">${STATUS_VALUES.filter((v) => v !== ep.status).map((v) => `<button data-set="${v}">${v === "approved" ? icon("check", 15) : v === "rejected" ? icon("x", 15) : v === "disabled" ? icon("alert", 15) : icon("undo", 15)} ${v === "candidate" ? "Reset to candidate" : STATUS_LABEL[v]}</button>`).join("")}</div>
         </div>
@@ -560,7 +615,8 @@ class CfSeriesAdmin extends HTMLElement {
     const s = this._current();
     if (!pane || !s) return;
     const c = counts(s);
-    const dates = s.episodes.map((e) => e.published_at).filter(Boolean).sort();
+    const dates = (s.episodes || []).map((e) => e.published_at).filter(Boolean).sort();
+    const safeChannelUrl = safeHttpUrl(s.source?.channel_url);
     pane.innerHTML = `
       <div class="stat-grid">
         <div class="stat"><b>${s.episode_count}</b><span>Episodes</span></div>
@@ -570,8 +626,8 @@ class CfSeriesAdmin extends HTMLElement {
       </div>
       <div class="kv">
         <div>Series id</div><div>${escapeHtml(s.id)}</div>
-        <div>Provider</div><div>${escapeHtml(s.source?.provider || "unknown")}</div>
-        <div>Source</div><div>${s.source?.channel_url ? `<a href="${escapeHtml(s.source.channel_url)}" target="_blank" rel="noopener">${escapeHtml(s.source.channel_url)}</a>` : "—"}</div>
+        <div>Provider</div><div>${escapeHtml(s.source?.provider || s.source_provider || "unknown")}</div>
+        <div>Source</div><div>${safeChannelUrl ? `<a href="${escapeHtml(safeChannelUrl)}" target="_blank" rel="noopener">${escapeHtml(safeChannelUrl)}</a>` : "—"}</div>
         ${s.source?.playlist_id ? `<div>Playlist</div><div>${escapeHtml(s.source.playlist_id)}</div>` : ""}
         <div>Published range</div><div>${dates.length ? `${fmtDate(dates[0])} → ${fmtDate(dates[dates.length - 1])}` : "—"}</div>
         <div>Description</div><div>${escapeHtml(s.description || "—")}</div>
@@ -603,11 +659,12 @@ class CfSeriesAdmin extends HTMLElement {
     const idx = list.findIndex((e) => e.id === this._selEp);
     const ep = idx >= 0 ? list[idx] : null;
     if (!s || !ep) {
-      panel.innerHTML = `<div class="panel-head"><h2><span style="color:var(--accent-hi)">${icon("play", 18)}</span> Episode Details</h2></div><div class="empty">Select an episode.</div>`;
+      panel.innerHTML = `<div class="panel-head"><h2><span style="color:var(--accent-hi)">${icon("play", 18)}</span> Episode Details</h2></div><div class="empty">${this._detailLoading === s?.id ? "Loading…" : "Select an episode."}</div>`;
       return;
     }
-    const desc = this._descs.get(s.id)?.get(ep.id) || "";
+    const desc = ep.description || "";
     const embed = this._playing ? embedUrl(ep) : null;
+    const safeSourceUrl = safeHttpUrl(ep.source?.url);
     const rights = ep.rights?.status || "unverified";
     const pendingTone = ep.status === "candidate" ? "Review pending" : STATUS_LABEL[ep.status] || ep.status;
     panel.innerHTML = `
@@ -625,7 +682,7 @@ class CfSeriesAdmin extends HTMLElement {
         <div class="kv">
           <div>Series</div><div>${escapeHtml(s.title)}</div>
           <div>Duration</div><div>${ep.duration ? fmtHMS(ep.duration) : "unknown"}</div>
-          <div>Source</div><div>${escapeHtml(ep.source?.provider || "unknown")} ${ep.source?.url ? `<a href="${escapeHtml(ep.source.url)}" target="_blank" rel="noopener" title="Open source">${icon("external", 14)}</a>` : ""}</div>
+          <div>Source</div><div>${escapeHtml(ep.source?.provider || "unknown")} ${safeSourceUrl ? `<a href="${escapeHtml(safeSourceUrl)}" target="_blank" rel="noopener" title="Open source">${icon("external", 14)}</a>` : ""}</div>
           <div>Aired</div><div>${fmtDate(ep.published_at)}</div>
         </div>
         ${desc ? `<div class="desc"><h4>Description</h4><p>${escapeHtml(desc)}</p></div>` : ""}
@@ -639,7 +696,7 @@ class CfSeriesAdmin extends HTMLElement {
         </details>
       </div>
       <div class="decision"><h4>Editorial Decision</h4>
-        <span class="pill" data-tone="${ep.status}">${escapeHtml(pendingTone)}</span>
+        <span class="pill" data-tone="${escapeHtml(ep.status)}">${escapeHtml(pendingTone)}</span>
         <span title="Approving makes an episode eligible for scheduling; rejected episodes are never scheduled." style="color:var(--text-muted)">${icon("info", 16)}</span></div>
       <div class="decision-btns">
         <button class="outline reject-btn">${icon("x", 17)} Reject</button>
@@ -649,7 +706,7 @@ class CfSeriesAdmin extends HTMLElement {
     panel.querySelector(".next-ep").addEventListener("click", () => this._stepEp(1));
     panel.querySelector(".big-play")?.addEventListener("click", () => {
       if (embedUrl(ep)) { this._playing = true; this._renderDetail(); }
-      else if (ep.source?.url) window.open(ep.source.url, "_blank", "noopener");
+      else if (safeSourceUrl) window.open(safeSourceUrl, "_blank", "noopener");
     });
     panel.querySelector(".approve-btn").addEventListener("click", () => this._setStatus(s, [ep.id], "approved"));
     panel.querySelector(".reject-btn").addEventListener("click", () => this._setStatus(s, [ep.id], "rejected"));
@@ -673,13 +730,23 @@ class CfSeriesAdmin extends HTMLElement {
   // ---------- writes (unchanged server contract) ----------
 
   async _persist(s, ep, status, rightsStatus, notes) {
+    const prevStatus = ep.status;
     await seriesAdminApi.saveEpisode({ series_id: s.id, episode_id: ep.id, status, rights_status: rightsStatus, rights_notes: notes });
     ep.status = status;
     ep.rights = { status: rightsStatus, notes };
+    if (prevStatus !== status) {
+      const idxRow = this._series.find((x) => x.id === s.id);
+      for (const target of [idxRow, s]) {
+        if (!target) continue;
+        target.status_counts = { ...(target.status_counts || {}) };
+        if (prevStatus && target.status_counts[prevStatus] > 0) target.status_counts[prevStatus]--;
+        target.status_counts[status] = (target.status_counts[status] || 0) + 1;
+      }
+    }
   }
 
   async _setStatus(s, ids, status) {
-    const eps = ids.map((id) => s.episodes.find((e) => e.id === id)).filter(Boolean);
+    const eps = ids.map((id) => (s.episodes || []).find((e) => e.id === id)).filter(Boolean);
     let ok = 0;
     const failed = [];
     for (const ep of eps) {

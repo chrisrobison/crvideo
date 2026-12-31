@@ -17,7 +17,7 @@ Several independent PHP scripts live here:
 
 `download-cache.php` pre-fetches the Drive video for whichever playlist
 entry is airing right now, plus the one airing next, to `../cache/*.mp4`.
-`sync-player.html` plays that local copy when it's present instead of
+`legacy/sync-player.html` plays that local copy when it's present instead of
 streaming straight from the Drive API in the browser -- which avoids the
 403/"automated queries" block entirely for cached entries, since there's no
 cross-site request or OAuth token in the URL at all once a file is local.
@@ -33,7 +33,7 @@ install) -- nothing to `composer install`.
 ## One-time setup
 
 This needs a Google **service account** -- unlike the browser-side OAuth
-flow (`scheduler/js/drive.js`, `sync-player.html`), a cron job can't pop up
+flow (`scheduler/js/drive.js`, `legacy/sync-player.html`), a cron job can't pop up
 a consent screen, so it needs a credential that works unattended.
 
 1. **Create a service account** in the same Google Cloud project as the
@@ -90,14 +90,14 @@ see the code comment on `SOUND_STORAGE_KEY`).
 For a dedicated kiosk box where you want sound from boot with zero
 interaction ever, use `server/kiosk-launch.sh`: it launches Chrome with
 `--autoplay-policy=no-user-gesture-required` (disables the autoplay
-restriction entirely) and loads `sync-player.html?unmuted` (tells the page
+restriction entirely) and loads `legacy/sync-player.html?unmuted` (tells the page
 to skip its own mute-by-default logic, since the flag makes it unnecessary).
 Point whatever starts on login/boot on that machine (a systemd user service,
 an XDG autostart entry, `crontab @reboot`, etc.) at it. Override the URL or
 Chrome profile dir via `CRVIDEO_PLAYER_URL` / `CRVIDEO_CHROME_PROFILE` env
 vars if needed.
 
-## How `sync-player.html` uses this
+## How `legacy/sync-player.html` uses this
 
 On boot and on every manifest refresh, the player also fetches
 `cache/manifest.json`. For an entry with a `driveFileId`, it plays

@@ -76,7 +76,22 @@ final class Http
 
     public static function ip(): string
     {
-        return (string) ($_SERVER['REMOTE_ADDR'] ?? 'cli');
+        $remote = (string) ($_SERVER['REMOTE_ADDR'] ?? 'cli');
+        $trustedRaw = (string) Config::get('CRVIDEO_TRUSTED_PROXIES', '');
+        if ($trustedRaw === '' || !isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            return $remote;
+        }
+        $trusted = array_values(array_filter(array_map('trim', explode(',', $trustedRaw))));
+        if (!in_array($remote, $trusted, true)) {
+            return $remote;
+        }
+        $chain = array_reverse(array_map('trim', explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])));
+        foreach ($chain as $candidate) {
+            if ($candidate !== '' && filter_var($candidate, FILTER_VALIDATE_IP) !== false && !in_array($candidate, $trusted, true)) {
+                return $candidate;
+            }
+        }
+        return $remote;
     }
 
     /** Shared dispatcher for api/*.php: session, CSRF on writes, safe errors. */

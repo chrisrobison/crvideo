@@ -15,6 +15,8 @@ declare(strict_types=1);
 // an approved entry simply never gets looked up again once its inputs
 // change, since its hash no longer matches anything the pipeline computes).
 
+require_once dirname(__DIR__, 3) . '/server/lib/JsonFile.php';
+
 final class ScriptCache
 {
     public static function dirFor(string $channelDir): string
@@ -84,17 +86,6 @@ final class ScriptCache
 
     private static function atomicWriteJson(string $path, array $data): void
     {
-        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($json === false) {
-            throw new RuntimeException("Failed to encode JSON for: $path");
-        }
-        $tmp = $path . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
-        if (file_put_contents($tmp, $json . "\n") === false) {
-            throw new RuntimeException("Failed to write temp file: $tmp");
-        }
-        if (!rename($tmp, $path)) {
-            @unlink($tmp);
-            throw new RuntimeException("Failed to finalize write for: $path");
-        }
+        JsonFile::writeAtomic($path, $data);
     }
 }

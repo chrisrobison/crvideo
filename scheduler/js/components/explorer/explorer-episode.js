@@ -4,6 +4,7 @@
 // project's provider adapters and is separate from previewing an airing.
 
 import * as M from "./explorer-model.js";
+import { safeHttpUrl } from "../ui-kit.js";
 import { esc, thumb, pill, kv, section, emptyNote, btn, icons, fmtDateTime, fmtDuration, fmtDate, notRecorded, plural, titleCase, EDITORIAL_TONE, RIGHTS_LABEL, RIGHTS_TONE } from "./explorer-ui.js";
 
 /** What the preview stage can honestly do for an episode (never invents a URL). */
@@ -19,12 +20,14 @@ export function episodePlayability(ep) {
 }
 
 export function stageHtml(persistKey, poster, play, act = "preview-episode") {
+  const safePoster = safeHttpUrl(poster);
+  const safePlayUrl = safeHttpUrl(play.url);
   return `
     <div class="stage" data-persist="${esc(persistKey)}">
       <div class="host" data-host>
-        ${poster ? `<img src="${esc(poster)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+        ${safePoster ? `<img src="${esc(safePoster)}" alt="" referrerpolicy="no-referrer">` : ""}
         ${play.ok ? `<button class="bigplay" data-act="${act}" aria-label="Play preview" title="Preview (plays inside the provider's own player)">${icons.play}</button>`
-          : `<div class="noplay">${esc(play.reason)}${play.url ? ` <a href="${esc(play.url)}" target="_blank" rel="noopener noreferrer">Open at source ↗</a>` : ""}</div>`}
+          : `<div class="noplay">${esc(play.reason)}${safePlayUrl ? ` <a href="${esc(safePlayUrl)}" target="_blank" rel="noopener noreferrer">Open at source ↗</a>` : ""}</div>`}
       </div>
       <div class="stage-msg" data-msg aria-live="polite"></div>
     </div>`;
@@ -42,6 +45,8 @@ export function renderEpisode(store) {
 
   const play = episodePlayability(ep);
   const src = ep.source || {};
+  const safeSrcUrl = safeHttpUrl(src.url);
+  const safeThumbUrl = safeHttpUrl(ep.thumbnail_url);
   const airs = store.airingsOfEpisode(sid, eid);
   const t = store.effectiveT();
   const carriers = store.carriersOf(sid);
@@ -60,7 +65,7 @@ export function renderEpisode(store) {
     ${kv("Duration", ep.duration != null ? esc(fmtDuration(ep.duration)) : notRecorded)}
     ${kv("Published", ep.published_at ? esc(fmtDate(Date.parse(ep.published_at) / 1000)) : notRecorded)}
     ${kv("Provider", `${esc(titleCase(src.provider || "unknown"))}${src.channel_title ? ` · ${esc(src.channel_title)}` : ""}`)}
-    ${kv("Source", src.url ? `<a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.url.replace(/^https?:\/\//, "").slice(0, 52))} ↗</a>` : ep.media_url ? esc(ep.media_url) : notRecorded)}
+    ${kv("Source", safeSrcUrl ? `<a href="${esc(safeSrcUrl)}" target="_blank" rel="noopener noreferrer">${esc(safeSrcUrl.replace(/^https?:\/\//, "").slice(0, 52))} ↗</a>` : src.url ? esc(src.url) : ep.media_url ? esc(ep.media_url) : notRecorded)}
     ${kv("Playback", [src.embeddable === false ? pill("Embedding disabled", "bad") : src.embeddable ? pill("Embeddable", "good") : "", src.availability ? pill(titleCase(src.availability), src.availability === "available" ? "good" : "warn") : "", src.privacy_status ? pill(titleCase(src.privacy_status), "muted") : "", src.made_for_kids ? pill("Made for kids", "info") : ""].filter(Boolean).join(" ") || notRecorded)}
     ${kv("Editorial status", ep.status ? pill(titleCase(ep.status), EDITORIAL_TONE[ep.status] || "muted") : notRecorded)}
     ${kv("Rights", ep.rights?.status ? pill(RIGHTS_LABEL[ep.rights.status] || ep.rights.status, rightsTone) : notRecorded)}
@@ -68,10 +73,10 @@ export function renderEpisode(store) {
   `);
 
   const assets = section("Associated media assets", `
-    ${ep.thumbnail_url ? kv("Thumbnail", `<a href="${esc(ep.thumbnail_url)}" target="_blank" rel="noopener noreferrer">image ↗</a>`) : ""}
+    ${safeThumbUrl ? kv("Thumbnail", `<a href="${esc(safeThumbUrl)}" target="_blank" rel="noopener noreferrer">image ↗</a>`) : ""}
     ${src.video_id ? kv("Video id", `<code>${esc(src.video_id)}</code> <span class="faint">(hosted by ${esc(titleCase(src.provider))}; Explorer never downloads or proxies it)</span>`) : ""}
     ${ep.media_url ? kv("Media file", esc(ep.media_url)) : ""}
-    ${!ep.thumbnail_url && !src.video_id && !ep.media_url ? emptyNote("No media assets recorded.") : ""}`);
+    ${!safeThumbUrl && !src.video_id && !ep.media_url ? emptyNote("No media assets recorded.") : ""}`);
 
   const airingRows = airs.length ? airs.slice(0, 30).map((a) => {
     const ch = store.channel(a.channelId);

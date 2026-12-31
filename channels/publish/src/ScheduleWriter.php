@@ -22,6 +22,9 @@ declare(strict_types=1);
 // backup, like youtube-import/src/YouTubeSeriesWriter.php and
 // server/publish-playlist.php.
 
+require_once __DIR__ . '/ContinuityFiller.php';
+require_once dirname(__DIR__, 3) . '/server/lib/JsonFile.php';
+
 final class ScheduleWriter
 {
     /**
@@ -73,44 +76,6 @@ final class ScheduleWriter
                 'end' => $p['end'] - $windowStartTs,
             ];
         }
-        // Splits [relStart,relEnd) into segments, each fully inside one program's
-        // effective window (tagged with its occurrence_id) or fully outside every
-        // one (untagged). Usually a gap is entirely one or the other, but this stays
-        // correct when a raw gap straddles a program's end and further unscheduled
-        // time beyond it (e.g. the last program in a window): the in-program portion
-        // is attributed and only the remainder is left as an unattributed station
-        // break.
-        $splitGapByPrograms = static function (int $relStart, int $relEnd) use ($relPrograms): array {
-            $segments = [];
-            $cursor = $relStart;
-            while ($cursor < $relEnd) {
-                $owner = null;
-                foreach ($relPrograms as $p) {
-                    if ($cursor >= $p['start'] && $cursor < $p['end']) {
-                        $owner = $p;
-                        break; // programs never overlap -- at most one can ever match
-                    }
-                }
-                if ($owner !== null) {
-                    $segEnd = min($relEnd, $owner['end']);
-                } else {
-                    // Unowned time: stop at the next program's own start. See
-                    // ContinuityFiller::splitByProgramBoundaries()'s identical fix:
-                    // a program's first real item can start a few seconds after its
-                    // effective window does (ProgrammingCompiler's $minimumLeadInSeconds).
-                    $nextStart = $relEnd;
-                    foreach ($relPrograms as $p) {
-                        if ($p['start'] > $cursor && $p['start'] < $nextStart) {
-                            $nextStart = $p['start'];
-                        }
-                    }
-                    $segEnd = $nextStart;
-                }
-                $segments[] = [$cursor, $segEnd, $owner['occurrence_id'] ?? null];
-                $cursor = $segEnd;
-            }
-            return $segments;
-        };
 
         $relItems = [];
         $cursor = 0;
@@ -119,7 +84,7 @@ final class ScheduleWriter
             $relStart = $it['start'] - $windowStartTs;
             $relEnd = $it['end'] - $windowStartTs;
             if ($relStart > $cursor) {
-                foreach ($splitGapByPrograms($cursor, $relStart) as [$segStart, $segEnd, $segProgramId]) {
+                foreach (ContinuityFiller::splitGapAcrossPrograms($cursor, $relStart, $relPrograms) as [$segStart, $segEnd, $segProgramId]) {
                     $relItems[] = [
                         'type' => 'gap',
                         'start' => $segStart,
@@ -191,7 +156,7 @@ final class ScheduleWriter
             $cursor = $relEnd;
         }
         if ($cursor < $windowSeconds) {
-            foreach ($splitGapByPrograms($cursor, $windowSeconds) as [$segStart, $segEnd, $segProgramId]) {
+            foreach (ContinuityFiller::splitGapAcrossPrograms($cursor, $windowSeconds, $relPrograms) as [$segStart, $segEnd, $segProgramId]) {
                 $relItems[] = [
                     'type' => 'gap',
                     'start' => $segStart,
@@ -228,6 +193,35 @@ final class ScheduleWriter
         ];
 
         self::atomicWriteJson($path, $schedule);
+
+        // Emit a compact sibling epg.json for guide/browse views so they don't
+        // need to download full source/media_url payloads for every item.
+        $epgItems = array_map(static function (array $item): array {
+            $out = [
+                'type' => $item['type'],
+                'start' => $item['start'],
+                'duration' => $item['duration'],
+                'playable' => ($item['type'] === 'video'),
+            ];
+            foreach (['id', 'title', 'program_id'] as $k) {
+                if (isset($item[$k])) {
+                    $out[$k] = $item[$k];
+                }
+            }
+            return $out;
+        }, $relItems);
+        $epg = [
+            'schema_version' => 1,
+            'channel' => $channelName,
+            'anchor' => $windowStart->format('c'),
+            'blocks' => [[
+                'duration' => $windowSeconds,
+                'items' => $epgItems,
+            ]],
+            ...($relPrograms ? ['programs' => $relPrograms] : []),
+        ];
+        JsonFile::writeAtomic(dirname($path) . '/epg.json', $epg, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE, 0775, false, 0664);
+
         return $schedule;
     }
 
@@ -246,32 +240,13 @@ final class ScheduleWriter
 
     private static function atomicWriteJson(string $path, array $data): void
     {
-        $dir = dirname($path);
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new RuntimeException("Failed to create directory: $dir");
-        }
-        if (is_file($path)) {
-            // Replace (don't overwrite) a stale .bak: it may be owned by the other user (web server vs CLI)
-            // and not writable, but removing/creating it only needs the directory's group write bit.
-            @unlink($path . '.bak');
-            if (!copy($path, $path . '.bak')) {
-                throw new RuntimeException("Failed to back up existing file before overwriting: $path.bak");
-            }
-            @chmod($path . '.bak', 0664);
-        }
-        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($json === false) {
-            throw new RuntimeException("Failed to encode JSON for: $path");
-        }
-        static $counter = 0;
-        $tmp = $path . '.' . getmypid() . '.' . (++$counter) . '.tmp';
-        if (file_put_contents($tmp, $json . "\n") === false) {
-            throw new RuntimeException("Failed to write temp file: $tmp");
-        }
-        if (!rename($tmp, $path)) {
-            @unlink($tmp);
-            throw new RuntimeException("Failed to finalize write for: $path");
-        }
-        @chmod($path, 0664); // group-writable: the web server (www-data) and the CLI user share these files
+        JsonFile::writeAtomic(
+            $path,
+            $data,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+            0775,
+            true,
+            0664,
+        );
     }
 }

@@ -48,7 +48,7 @@
 
 import { meter } from "./analytics.js";
 import {
-  CHANNEL_ID, listChannels, loadChannel, loadCatalog, loadTheme, loadAnnouncements, loadBumpSchedule, loadBumpDefinitionsFor,
+  CHANNEL_ID, listChannels, loadChannel, loadCatalog, findCatalogItem, loadTheme, loadAnnouncements, loadBumpSchedule, loadBumpDefinitionsFor,
   airings, nextProgram, now, clock, minutesLeft, BroadcastPlayer,
 } from "./broadcast.js";
 import { TOPICS, publish, publishState } from "../js/bus.js";
@@ -214,6 +214,7 @@ export class ChannelPlayer extends HTMLElementBase {
     this._dialTimer = 0;
     this._engaged = false;
     this._slateKey = null;
+    this._tuneGen = 0;
     this._busBump = null; // the activeBump last announced on the bus
     this._boundKeydown = (e) => this._onKeydown(e);
 
@@ -265,6 +266,7 @@ export class ChannelPlayer extends HTMLElementBase {
     clearInterval(this._everySecond);
     this._everySecond = 0;
     document.removeEventListener("keydown", this._boundKeydown);
+    queueMicrotask(() => { if (!this.isConnected) this.player.stop(); });
   }
 
   attributeChangedCallback(name) {
@@ -282,20 +284,28 @@ export class ChannelPlayer extends HTMLElementBase {
   // ---------- tuning ----------
 
   async tune(id) {
+    const gen = ++this._tuneGen;
     let next;
     try {
       next = await loadChannel(id);
     } catch (err) {
       console.error(err);
-      if (!this._channel) this._fatal(`Channel "${id}" is off the air.`);
+      if (gen === this._tuneGen && !this._channel) this._fatal(`Channel "${id}" is off the air.`);
       return;
     }
+    if (gen !== this._tuneGen) return;
     const changed = this._channel?.id !== next.id;
     this._channel = next;
+    this._bumperTheme = null;
+    this._announcements = null;
+    this._bumpSchedule = null;
+    this._bumpDefinitions = null;
+    this._slateKey = null;
     if (this.standalone) {
       history.replaceState(null, "", `?ch=${encodeURIComponent(id)}`);
     }
     const q = (sel) => this._root.querySelector(sel);
+    q(".fatal").hidden = true;
     loadTheme(next).then((bumperTheme) => {
       if (this._channel !== next) return;
       this._bumperTheme = bumperTheme;
@@ -465,7 +475,7 @@ export class ChannelPlayer extends HTMLElementBase {
       q(".title").textContent = next.title;
       q(".about").textContent = "";
       loadCatalog(ch).then((catalog) => {
-        const item = catalog.get(next.id);
+        const item = findCatalogItem(catalog, next.id);
         if (item && this._slateKey === key) q(".about").textContent = [item.year, item.creator].filter(Boolean).join(" · ");
       });
       q(".comingList").replaceChildren(...later.map((a) => {

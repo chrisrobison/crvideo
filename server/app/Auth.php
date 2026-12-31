@@ -59,8 +59,9 @@ final class Auth
     {
         $email = Input::email($body);
         $password = is_string($body['password'] ?? null) ? $body['password'] : '';
-        RateLimit::hit('login-ip:' . Http::ip(), 30, 900);
-        RateLimit::hit("login:$email", 10, 900);
+        $ip = Http::ip();
+        RateLimit::hit("login-ip:$ip", 40, 900);
+        RateLimit::hit("login:$ip:$email", 10, 900);
         $user = Db::one('SELECT * FROM users WHERE email = ?', [$email]);
         // A real hash of a random value, so an unknown email costs the same as a wrong password.
         static $dummy = null;
@@ -81,7 +82,18 @@ final class Auth
     {
         $_SESSION = [];
         if (session_status() === PHP_SESSION_ACTIVE) {
-            session_regenerate_id(true);
+            $params = session_get_cookie_params();
+            session_destroy();
+            if (!headers_sent()) {
+                setcookie(session_name(), '', [
+                    'expires' => time() - 3600,
+                    'path' => $params['path'] ?: '/',
+                    'domain' => $params['domain'] ?? '',
+                    'secure' => (bool) ($params['secure'] ?? false),
+                    'httponly' => (bool) ($params['httponly'] ?? true),
+                    'samesite' => $params['samesite'] ?: 'Lax',
+                ]);
+            }
         }
     }
 

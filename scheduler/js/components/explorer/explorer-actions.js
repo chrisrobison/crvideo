@@ -81,7 +81,12 @@ export function runAction(store, el) {
     case "open-series-review": handoff.seriesReview(d.series || store.route.series, d.episode || null); return true;
     case "open-bump-studio": handoff.bumpCompose(d.id); return true;
     case "open-bump-schedule": handoff.bumpSchedule(d.channel || store.route.channel); return true;
-    case "watch-channel": handoff.watchChannel(d.channel || store.route.channel); return true;
+    case "watch-channel": {
+      const cid = d.channel || store.route.channel;
+      const ch = store.channels?.find((c) => c.id === cid);
+      handoff.watchChannel(ch?.watch_key || cid);
+      return true;
+    }
     default: return false;
   }
 }

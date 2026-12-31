@@ -8,7 +8,7 @@
 
 import * as M from "./explorer-model.js";
 import { mediaUrl, getBumperTheme } from "./explorer-api.js";
-import { esc, explorerCSS, section, emptyNote, icons, kv, plural, fmtDuration } from "./explorer-ui.js";
+import { esc, explorerCSS, section, emptyNote, icons, kv, plural, fmtDuration, wireThumbFallbacks } from "./explorer-ui.js";
 import { runAction } from "./explorer-actions.js";
 import { renderChannel } from "./explorer-channel.js";
 import { renderSeries } from "./explorer-series.js";
@@ -80,6 +80,7 @@ class ExplorerInspector extends HTMLElement {
     this.shadowRoot.innerHTML = `<style>${explorerCSS}${STYLE}</style>
       <div class="dock" hidden><span class="dock-l"></span><div class="dock-host"></div><button data-act="dock-close" aria-label="Stop and close player">✕</button></div>
       <div class="body" tabindex="-1" aria-live="polite"></div>`;
+    wireThumbFallbacks(this.shadowRoot);
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !this.shadowRoot.querySelector(".dock").hidden) this._closeDock();

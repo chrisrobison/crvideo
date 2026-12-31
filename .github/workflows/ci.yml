@@ -45,7 +45,7 @@ jobs:
         run: CRVIDEO_TEST_MINIO="$HOME/go/bin/minio" php server/app/tests/run-tests.php
       - name: Existing suites
         run: |
-          for suite in channels/publish channels/announcer server ia-import youtube-import; do
+          for suite in channels/publish channels/finder channels/announcer server ia-import youtube-import; do
             php "$suite/tests/run-tests.php"
           done
           cd channels && node --test "tests/*.test.js"

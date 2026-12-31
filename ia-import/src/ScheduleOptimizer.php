@@ -316,13 +316,14 @@ final class ScheduleOptimizer
                             if ($newUsedA > $this->slotSeconds + 1e-9 || $newUsedB > $this->slotSeconds + 1e-9) {
                                 continue;
                             }
-                            $before = abs($this->slotSeconds - $bins[$i]['used']) + abs($this->slotSeconds - $bins[$j]['used']);
-                            $after = abs($this->slotSeconds - $newUsedA) + abs($this->slotSeconds - $newUsedB);
+                            $before = ($this->slotSeconds - $bins[$i]['used']) ** 2 + ($this->slotSeconds - $bins[$j]['used']) ** 2;
+                            $after = ($this->slotSeconds - $newUsedA) ** 2 + ($this->slotSeconds - $newUsedB) ** 2;
                             if ($after < $before - 1e-9) {
                                 $bins[$i]['items'][$ii] = $itemB;
                                 $bins[$j]['items'][$jj] = $itemA;
                                 $bins[$i]['used'] = $newUsedA;
                                 $bins[$j]['used'] = $newUsedB;
+                                $itemA = $itemB;
                                 $improved = true;
                             }
                         }
@@ -387,15 +388,17 @@ final class ScheduleOptimizer
             $improved = false;
             for ($i = 0; $i < $n && $iterations < $budget; $i++) {
                 for ($j = $i + 1; $j < $n && $iterations < $budget; $j++) {
-                    foreach ($bins[$i]['items'] as $ii => $itemA) {
+                    foreach (array_keys($bins[$i]['items']) as $ii) {
                         if ($iterations >= $budget) {
                             break;
                         }
-                        foreach ($bins[$j]['items'] as $jj => $itemB) {
+                        foreach (array_keys($bins[$j]['items']) as $jj) {
                             $iterations++;
                             if ($iterations >= $budget) {
                                 break;
                             }
+                            $itemA = $bins[$i]['items'][$ii];
+                            $itemB = $bins[$j]['items'][$jj];
 
                             $durA = (float) $itemA['duration'];
                             $durB = (float) $itemB['duration'];

@@ -6,9 +6,19 @@ server {
     root /srv/crvideo;
     index index.html index.php;
 
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types application/json application/javascript text/css text/plain image/svg+xml;
+
     # Secrets, local state and server internals (mirrors router.php).
     location ~ /\.(?!well-known) { return 404; }
-    location ~ ^/server/(app|config|db|tools|tests)(/|$) { return 404; }
+    location ~ ^/server/(app|config|db|lib|tools|tests)(/|$) { return 404; }
+    location ~ ^/(ia-import|youtube-import)(/|$) { return 404; }
+    location ~ ^/channels/(publish|announcer)(/|$) { return 404; }
+    location ~* ^/channels/(publish|announce|announce-worker|announce-gc)\.php$ { return 404; }
+    location ~* ^/channels/(filler/build-quotes|ustv/build-schedule)\.php$ { return 404; }
+    location ~* ^/server/download-cache\.php$ { return 404; }
     location ~ /tests/ { return 404; }
     location ~* (\.(log|lock|sql|sh)|\.local\.php)$ { return 404; }
     location ~* (?<!schedule\.json)\.bak$ { return 404; }

@@ -130,4 +130,15 @@ final class AnnouncementContextTest
         $contexts = AnnouncementContextBuilder::buildAll('test-channel', $schedule, $meta, [], $config, "{$this->root}/series");
         Assert::true(count($contexts) > 0); // did not throw
     }
+
+    public function testEmitsCardProgramIdFromContinuityItem(): void
+    {
+        $contexts = $this->buildContexts();
+        $cont1 = $this->findByTransition($contexts, 'cont-1');
+        $cont4 = $this->findByTransition($contexts, 'cont-4');
+        Assert::notNull($cont1);
+        Assert::notNull($cont4);
+        Assert::same('block-b@110', $cont1['cardProgramId']);
+        Assert::null($cont4['cardProgramId']);
+    }
 }

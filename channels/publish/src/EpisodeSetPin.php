@@ -29,15 +29,17 @@ declare(strict_types=1);
 // publish runs on whatever machine actually runs publish.php, same as any
 // other local build cache in this repo.
 
+require_once dirname(__DIR__, 3) . '/server/lib/JsonFile.php';
+
 final class EpisodeSetPin
 {
     /**
      * @param list<string> $currentApprovedIds the series' currently-approved episode ids, in series.json's
      *                                          authored order (only consulted on the very first publish for
      *                                          this block, or when $refresh is true).
-     * @return array{episodeIds: list<string>, version: int, refreshed: bool}
+     * @return array{episodeIds: list<string>, version: int, refreshed: bool, path?: string, data?: array<string,mixed>}
      */
-    public static function resolve(string $stateDir, string $channelId, string $blockId, array $currentApprovedIds, bool $refresh): array
+    public static function resolve(string $stateDir, string $channelId, string $blockId, array $currentApprovedIds, bool $refresh, bool $persist = true): array
     {
         $path = self::path($stateDir, $channelId, $blockId);
         $existing = is_file($path) ? json_decode((string) file_get_contents($path), true) : null;
@@ -48,12 +50,20 @@ final class EpisodeSetPin
         }
 
         $version = (is_array($existing) && isset($existing['version'])) ? ((int) $existing['version']) + 1 : 1;
-        self::write($path, [
+        $data = [
             'version' => $version,
             'episode_ids' => $currentApprovedIds,
             'pinned_at' => gmdate('c'),
-        ]);
-        return ['episodeIds' => $currentApprovedIds, 'version' => $version, 'refreshed' => true];
+        ];
+        if ($persist) {
+            self::writePin($path, $data);
+        }
+        return ['episodeIds' => $currentApprovedIds, 'version' => $version, 'refreshed' => true, 'path' => $path, 'data' => $data];
+    }
+
+    public static function writePin(string $path, array $data): void
+    {
+        JsonFile::writeAtomic($path, $data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES, 0775, false, 0664);
     }
 
     private static function path(string $stateDir, string $channelId, string $blockId): string
@@ -61,26 +71,5 @@ final class EpisodeSetPin
         $safeChannel = preg_replace('/[^a-z0-9-]/i', '_', $channelId) ?? 'channel';
         $safeBlock = preg_replace('/[^a-z0-9_-]/i', '_', $blockId) ?? 'block';
         return rtrim($stateDir, '/') . "/$safeChannel.$safeBlock.json";
-    }
-
-    private static function write(string $path, array $data): void
-    {
-        $dir = dirname($path);
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new RuntimeException("Failed to create publish state directory: $dir");
-        }
-        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-        if ($json === false) {
-            throw new RuntimeException("Failed to encode episode-set pin for: $path");
-        }
-        static $counter = 0;
-        $tmp = $path . '.' . getmypid() . '.' . (++$counter) . '.tmp';
-        if (file_put_contents($tmp, $json) === false) {
-            throw new RuntimeException("Failed to write temp file: $tmp");
-        }
-        if (!rename($tmp, $path)) {
-            @unlink($tmp);
-            throw new RuntimeException("Failed to finalize write for: $path");
-        }
     }
 }

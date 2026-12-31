@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web server and the CLI user both write these trees
 
 // server/download-cache.php
@@ -23,6 +28,8 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 //
 // One-time setup required before this will work: server/README.md.
 
+require_once __DIR__ . '/lib/JsonFile.php';
+
 const ROOT = __DIR__ . '/..';
 const PLAYLIST_PATH = ROOT . '/playlist.json';
 const CACHE_DIR = ROOT . '/cache';
@@ -32,6 +39,7 @@ const KEY_PATH = __DIR__ . '/service-account.json';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FFMPEG_BIN = '/usr/bin/ffmpeg';
+const DRIVE_FILE_ID_PATTERN = '/^[A-Za-z0-9_-]{10,128}$/';
 
 function log_line(string $msg): void
 {
@@ -119,6 +127,9 @@ function loadPlaylist(): array
 
 function findCurrentAndNext(array $entries, int $nowSec): array
 {
+    if (!$entries) {
+        return ['current' => null, 'next' => null];
+    }
     $idx = null;
     foreach ($entries as $i => $e) {
         if ($nowSec >= $e['startSec'] && $nowSec < $e['endSec']) {
@@ -127,20 +138,30 @@ function findCurrentAndNext(array $entries, int $nowSec): array
         }
     }
     if ($idx === null) {
-        return ['current' => null, 'next' => $entries[0] ?? null];
+        // Inside a gap: pick the next upcoming entry after $nowSec, wrapping to
+        // $entries[0] only when $nowSec is past the last entry of the cycle.
+        foreach ($entries as $e) {
+            if ($e['startSec'] > $nowSec) {
+                return ['current' => null, 'next' => $e];
+            }
+        }
+        return ['current' => null, 'next' => $entries[0]];
     }
     return ['current' => $entries[$idx], 'next' => $entries[($idx + 1) % count($entries)]];
 }
 
 function downloadToFile(string $fileId, string $token, string $destPath): void
 {
+    if (preg_match(DRIVE_FILE_ID_PATTERN, $fileId) !== 1) {
+        throw new InvalidArgumentException('Invalid driveFileId.');
+    }
     $tmpPath = $destPath . '.part';
     $fh = fopen($tmpPath, 'wb');
     if ($fh === false) {
         throw new RuntimeException("Could not open $tmpPath for writing.");
     }
 
-    $ch = curl_init("https://www.googleapis.com/drive/v3/files/$fileId?alt=media");
+    $ch = curl_init("https://www.googleapis.com/drive/v3/files/" . rawurlencode($fileId) . "?alt=media");
     curl_setopt_array($ch, [
         CURLOPT_HTTPHEADER => ["Authorization: Bearer $token"],
         CURLOPT_FILE => $fh,
@@ -188,19 +209,14 @@ function remux(string $rawPath, string $destPath): void
 
 function readManifest(): array
 {
-    if (!is_file(MANIFEST_PATH)) {
-        return [];
-    }
-    $data = json_decode((string) file_get_contents(MANIFEST_PATH), true);
-    return is_array($data) ? $data : [];
+    return JsonFile::read(MANIFEST_PATH) ?? [];
 }
 
 function cleanupOrphanedPartFiles(): void
 {
-    // A cron entry wraps this script in `flock -n`, so only one instance ever
-    // runs at a time -- any .part/.raw file found here is leftover from a run
-    // that crashed or got killed mid-download or mid-remux, never one that's
-    // actively being written.
+    // Guarded by an exclusive non-blocking flock on CACHE_DIR/.lock in main()
+    // (in addition to any cron `flock -n`), so only one instance ever runs at a
+    // time -- any .part/.raw file found here is leftover from a crashed run.
     $patterns = ['/*.mp4.part', '/*.mp4.raw', '/*.mp4.raw.part'];
     foreach ($patterns as $pattern) {
         foreach (glob(CACHE_DIR . $pattern) ?: [] as $f) {
@@ -212,86 +228,107 @@ function cleanupOrphanedPartFiles(): void
 
 function main(): int
 {
-    if (!is_dir(CACHE_DIR)) {
-        mkdir(CACHE_DIR, 0775, true);
+    if (!is_dir(CACHE_DIR) && !mkdir(CACHE_DIR, 0775, true) && !is_dir(CACHE_DIR)) {
+        log_line('Could not create cache directory: ' . CACHE_DIR);
+        return 1;
     }
-    cleanupOrphanedPartFiles();
 
-    ['entries' => $entries, 'timezone' => $tz] = loadPlaylist();
-    $nowSec = secondsSinceMidnight(new DateTimeImmutable('now'), $tz);
-    ['current' => $current, 'next' => $next] = findCurrentAndNext($entries, $nowSec);
-    $wanted = array_values(array_filter([$current, $next]));
+    $exit = JsonFile::withLock(CACHE_DIR . '/.lock', static function (): int {
+        cleanupOrphanedPartFiles();
 
-    if (!$wanted) {
-        log_line('Nothing scheduled right now; nothing to do.');
+        ['entries' => $entries, 'timezone' => $tz] = loadPlaylist();
+        $nowSec = secondsSinceMidnight(new DateTimeImmutable('now'), $tz);
+        ['current' => $current, 'next' => $next] = findCurrentAndNext($entries, $nowSec);
+        $wanted = array_values(array_filter([$current, $next], static function (?array $e): bool {
+            return is_array($e) && is_string($e['driveFileId'] ?? null) && $e['driveFileId'] !== '';
+        }));
+
+        if (!$wanted) {
+            log_line('Nothing Drive-backed scheduled right now; nothing to do.');
+            return 0;
+        }
+
+        $manifest = readManifest();
+        $keepIds = [];
+        $token = null;
+        $hadFailure = false;
+
+        foreach ($wanted as $entry) {
+            $fileId = (string) $entry['driveFileId'];
+            $title = (string) ($entry['title'] ?? $fileId);
+            if (preg_match(DRIVE_FILE_ID_PATTERN, $fileId) !== 1) {
+                log_line("Skipping \"$title\": invalid driveFileId.");
+                $hadFailure = true;
+                continue;
+            }
+            $keepIds[] = $fileId;
+            $destPath = CACHE_DIR . "/$fileId.mp4";
+
+            if (is_file($destPath) && filesize($destPath) > 0) {
+                $manifest[$fileId] = [
+                    'ready' => true,
+                    'path' => "cache/$fileId.mp4",
+                    'title' => $title,
+                    'updatedAt' => $manifest[$fileId]['updatedAt'] ?? gmdate('c'),
+                ];
+                continue;
+            }
+
+            log_line("Downloading \"$title\" ($fileId)...");
+            $rawPath = CACHE_DIR . "/$fileId.mp4.raw";
+            try {
+                $token ??= getAccessToken();
+                downloadToFile($fileId, $token, $rawPath);
+                log_line("Remuxing \"$title\" for seekable playback...");
+                remux($rawPath, $destPath);
+                @unlink($rawPath);
+                $manifest[$fileId] = [
+                    'ready' => true,
+                    'path' => "cache/$fileId.mp4",
+                    'title' => $title,
+                    'updatedAt' => gmdate('c'),
+                ];
+                log_line("Done: \"$title\"");
+            } catch (Throwable $e) {
+                @unlink($rawPath);
+                log_line("FAILED to download \"$title\" ($fileId): " . $e->getMessage());
+                $manifest[$fileId] = [
+                    'ready' => false,
+                    'title' => $title,
+                    'error' => $e->getMessage(),
+                    'updatedAt' => gmdate('c'),
+                ];
+                $hadFailure = true;
+            }
+        }
+
+        // Keep the cache to exactly what's current/next -- evict everything else
+        // (manifest entries and the .mp4 files themselves) so disk usage stays
+        // bounded to ~2 segments instead of growing toward the full 24h loop.
+        foreach (array_keys($manifest) as $id) {
+            if (!in_array($id, $keepIds, true)) {
+                unset($manifest[$id]);
+            }
+        }
+        foreach (glob(CACHE_DIR . '/*.mp4') ?: [] as $f) {
+            $id = basename($f, '.mp4');
+            if (!in_array($id, $keepIds, true)) {
+                log_line('Evicting stale cached file ' . basename($f));
+                @unlink($f);
+            }
+        }
+
+        JsonFile::writeAtomic(MANIFEST_PATH, $manifest);
+        return $hadFailure ? 1 : 0;
+    }, nonBlocking: true);
+
+    if ($exit === null) {
+        log_line('Another download-cache.php run is already in progress; exiting.');
         return 0;
     }
-
-    $manifest = readManifest();
-    $keepIds = array_map(fn(array $e) => $e['driveFileId'], $wanted);
-    $token = null;
-    $hadFailure = false;
-
-    foreach ($wanted as $entry) {
-        $fileId = $entry['driveFileId'];
-        $destPath = CACHE_DIR . "/$fileId.mp4";
-
-        if (is_file($destPath) && filesize($destPath) > 0) {
-            $manifest[$fileId] = [
-                'ready' => true,
-                'path' => "cache/$fileId.mp4",
-                'title' => $entry['title'],
-                'updatedAt' => $manifest[$fileId]['updatedAt'] ?? gmdate('c'),
-            ];
-            continue;
-        }
-
-        log_line("Downloading \"{$entry['title']}\" ($fileId)...");
-        $rawPath = CACHE_DIR . "/$fileId.mp4.raw";
-        try {
-            $token ??= getAccessToken();
-            downloadToFile($fileId, $token, $rawPath);
-            log_line("Remuxing \"{$entry['title']}\" for seekable playback...");
-            remux($rawPath, $destPath);
-            @unlink($rawPath);
-            $manifest[$fileId] = [
-                'ready' => true,
-                'path' => "cache/$fileId.mp4",
-                'title' => $entry['title'],
-                'updatedAt' => gmdate('c'),
-            ];
-            log_line("Done: \"{$entry['title']}\"");
-        } catch (Throwable $e) {
-            @unlink($rawPath);
-            log_line("FAILED to download \"{$entry['title']}\" ($fileId): " . $e->getMessage());
-            $manifest[$fileId] = [
-                'ready' => false,
-                'title' => $entry['title'],
-                'error' => $e->getMessage(),
-                'updatedAt' => gmdate('c'),
-            ];
-            $hadFailure = true;
-        }
-    }
-
-    // Keep the cache to exactly what's current/next -- evict everything else
-    // (manifest entries and the .mp4 files themselves) so disk usage stays
-    // bounded to ~2 segments instead of growing toward the full 24h loop.
-    foreach (array_keys($manifest) as $id) {
-        if (!in_array($id, $keepIds, true)) {
-            unset($manifest[$id]);
-        }
-    }
-    foreach (glob(CACHE_DIR . '/*.mp4') ?: [] as $f) {
-        $id = basename($f, '.mp4');
-        if (!in_array($id, $keepIds, true)) {
-            log_line('Evicting stale cached file ' . basename($f));
-            @unlink($f);
-        }
-    }
-
-    file_put_contents(MANIFEST_PATH, json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    return $hadFailure ? 1 : 0;
+    return (int) $exit;
 }
 
-exit(main());
+if (PHP_SAPI === 'cli' && realpath($argv[0] ?? '') === __FILE__) {
+    exit(main());
+}

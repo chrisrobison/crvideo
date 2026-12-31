@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web server and the CLI user both write these trees
 
 // channels/announce-worker.php
@@ -140,6 +145,11 @@ function worker_main(array $argv): int
     foreach ($channelIds as $channelId) {
         if ($processed >= $maxJobs) {
             break;
+        }
+        if (preg_match('/^[a-z0-9][a-z0-9_-]{0,99}$/', $channelId) !== 1) {
+            fwrite(STDERR, "Error: invalid channel id \"$channelId\".\n");
+            $failed++;
+            continue;
         }
         $config = $pipeline->resolveConfig($channelId);
         if (empty($config['enabled'])) {

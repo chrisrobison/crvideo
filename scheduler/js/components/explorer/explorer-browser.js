@@ -7,7 +7,7 @@
 //   Left  move to the previous column
 
 import * as M from "./explorer-model.js";
-import { esc, thumb, icons, explorerCSS, fmtDuration, fmtDateTime, fmtBytes, plural, titleCase } from "./explorer-ui.js";
+import { esc, thumb, icons, explorerCSS, fmtDuration, fmtDateTime, fmtBytes, plural, titleCase, wireThumbFallbacks } from "./explorer-ui.js";
 import { handoff } from "./explorer-actions.js";
 import { ruleText } from "./explorer-channel.js";
 
@@ -176,6 +176,7 @@ class ExplorerBrowser extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this.shadowRoot.innerHTML = `<style>${explorerCSS}${STYLE}</style><div class="cols" role="group" aria-label="Explorer columns"></div>`;
     const root = this.shadowRoot;
+    wireThumbFallbacks(root);
     root.addEventListener("click", (e) => this._onClick(e));
     root.addEventListener("dblclick", (e) => this._onDblClick(e));
     root.addEventListener("keydown", (e) => this._onKey(e));

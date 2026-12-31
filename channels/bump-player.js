@@ -22,8 +22,14 @@
 // policy) and ends with `.stop()`; `.setMuted()` can be called at any time.
 
 import { formatCountdown } from "./continuity-card.js";
+import { clock } from "./time-format.js";
 
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+function isSafeCssColor(c) {
+  const s = String(c || "").trim();
+  return /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)
+    || /^(?:rgb|hsl)a?\(\s*[\d.%\s,/+-]+\)$/i.test(s)
+    || /^[a-z]{3,20}$/i.test(s);
+}
 
 // ---------- pure, unit-testable helpers ----------
 
@@ -311,15 +317,25 @@ export class BumpPlayer extends HTMLElementBase {
     this._wireMedia();
     this._renderStatic();
     this._tick();
+    if (this._clock.playing) this._startTimer();
+  }
+
+  disconnectedCallback() {
+    this._stopTimer();
+    this.stop();
+  }
+
+  _startTimer() {
+    if (this._timer) return;
     // 1s safety net: rAF stops entirely in a background tab, but the
     // composition clock keeps reading real time, so this just re-aligns
     // media/text with it (never advances anything by itself).
     this._timer = setInterval(() => { this._tick(); this._sync(); }, 1000);
   }
 
-  disconnectedCallback() {
+  _stopTimer() {
     clearInterval(this._timer);
-    this.stop();
+    this._timer = 0;
   }
 
   /** @param {object|null} definition a full bump JSON object (see bumps/README.md), or null to reset to the plain default background.
@@ -412,7 +428,7 @@ export class BumpPlayer extends HTMLElementBase {
     const vars = { accent: "--bp-accent", accentWarm: "--bp-accent-warm", bg: "--bp-bg", bg2: "--bp-bg-2", fg: "--bp-fg", muted: "--bp-muted" };
     for (const [key, cssVar] of Object.entries(vars)) {
       const value = style?.[key];
-      if (value) this.style.setProperty(cssVar, value);
+      if (value && isSafeCssColor(value)) this.style.setProperty(cssVar, value);
       else this.style.removeProperty(cssVar);
     }
   }
@@ -443,7 +459,7 @@ export class BumpPlayer extends HTMLElementBase {
       image.removeAttribute("src");
     }
 
-    color.style.background = type === "color" ? (background.color || "") : "";
+    color.style.background = type === "color" && isSafeCssColor(background.color) ? background.color : "";
   }
 
   /** Points the audio/announcement elements at the definition's files --
@@ -520,6 +536,7 @@ export class BumpPlayer extends HTMLElementBase {
     this.setMuted(muted);
     this._applySources();
     this._clock.play(offset);
+    this._startTimer();
     this._sync({ force: true }); // synchronous: the media .play() calls stay inside the caller's gesture
     if (!this._raf && typeof requestAnimationFrame !== "undefined") this._raf = requestAnimationFrame(this._frame);
     this._emitState();
@@ -528,6 +545,7 @@ export class BumpPlayer extends HTMLElementBase {
   /** Freezes at the current composition time (play({offset}) resumes). */
   pause() {
     this._clock.pause();
+    this._stopTimer();
     this._pauseAll();
     this._emitState();
   }
@@ -545,6 +563,7 @@ export class BumpPlayer extends HTMLElementBase {
   stop() {
     this._clock.pause();
     this._clock.seek(0);
+    this._stopTimer();
     this._pauseAll();
     this._sync({ force: true });
     this._emitState();
@@ -583,6 +602,7 @@ export class BumpPlayer extends HTMLElementBase {
     if (this._endBehavior === "stop" && this._clock.playing && this._clock.elapsed >= this.duration) {
       this._clock.pause();
       this._clock.seek(this.duration);
+      this._stopTimer();
       this._pauseAll();
       this._emitState();
       this.dispatchEvent(new CustomEvent("bump-ended"));
@@ -664,14 +684,14 @@ export class BumpPlayer extends HTMLElementBase {
     hero.hidden = !first;
     if (first) {
       q(".hero .title").textContent = first.title;
-      q(".hero .start").textContent = timeFormat.format(new Date(first.startsAt * 1000));
+      q(".hero .start").textContent = clock(first.startsAt);
     }
 
     q(".list").replaceChildren(...rest.map((show) => {
       const li = document.createElement("li");
       const time = Object.assign(document.createElement("time"), {
         dateTime: new Date(show.startsAt * 1000).toISOString(),
-        textContent: timeFormat.format(new Date(show.startsAt * 1000)),
+        textContent: clock(show.startsAt),
       });
       const title = Object.assign(document.createElement("span"), { className: "t", textContent: show.title, title: show.title });
       li.append(time, title);

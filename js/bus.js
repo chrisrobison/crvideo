@@ -23,13 +23,10 @@
 //     delivery is synchronous, exactly like the EventTarget plumbing it
 //     replaced.
 //
-//   * One host per subscription: PanBus delivers a message once per
-//     matching subscription to that subscription's host element, and a
-//     PanClient listener on a shared host sees every delivery made to
-//     that host. Two subscriptions sharing `document` would therefore
-//     each receive the other's messages (and the other's retained
-//     replays). subscribe() gives every subscription its own hidden host
-//     element inside <pan-bus>, so each handler sees each message once.
+//   * Shared client: PanBus (vendor/larc/pan.js) tags every subscription
+//     with a unique `subId`, so a single shared PanClient on `document`
+//     isolates each subscription without allocating a DOM element or
+//     PanClient per subscribe() call.
 //
 // Per-frame traffic (requestAnimationFrame loops, <cr-bump>'s bump-time,
 // video timeupdate) must NOT go through here -- see docs/bus-topics.md.
@@ -198,20 +195,17 @@ export function createMemoryBackend() {
 
 /** Backend over the real vendored LARC bus (`@larcjs/core` 3.0.2). */
 async function createPanBackend() {
-  const { createClient, PanClient } = await import("@larcjs/core");
-  const client = createClient(document); // ensureBus() + a document-hosted client used for publish/request
+  const { createClient } = await import("@larcjs/core");
+  if (!document.body) {
+    await new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+  }
+  const client = createClient(document); // ensureBus() + shared document-hosted client
   await client.ready();
-  const busEl = document.querySelector("pan-bus");
   return {
     mode: "pan",
     publish(msg) { client.publish(msg); },
     subscribe(topics, handler, { retained = false } = {}) {
-      const host = document.createElement("pan-subscription");
-      host.hidden = true;
-      busEl.append(host);
-      const sub = new PanClient(host);
-      const off = sub.subscribe(topics, handler, { retained });
-      return () => { off(); sub.dispose(); host.remove(); };
+      return client.subscribe(topics, handler, { retained });
     },
     request(topic, data, opts) { return client.request(topic, data, opts); },
   };

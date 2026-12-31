@@ -6,7 +6,7 @@
 
 import "./nav.js";
 import "../player-view.js";
-import { now } from "../broadcast.js";
+import { loadChannel, now } from "../broadcast.js";
 import {
   startClock, loadChannelMetas, loadChannels, loadShowIndex, rememberChannel, lastChannelId, urls,
 } from "./data.js";
@@ -37,16 +37,32 @@ async function init() {
   } catch (err) {
     return emptyState(page, `Couldn't load the channel list (${err.message}).`);
   }
-  if (!metas.length) return emptyState(page, "No channels are on the air yet.");
-
   const wanted = param("ch");
-  meta = metas.find((m) => m.id === wanted) || metas.find((m) => m.id === lastChannelId()) || metas[0];
+  const isSharedWanted = /^t-[0-9a-f]{32}$/.test(wanted || "");
+  if (!metas.length && !isSharedWanted) return emptyState(page, "No channels are on the air yet.");
+
+  meta = metas.find((m) => m.id === wanted) || null;
+  let loaded = null;
+  if (!meta && isSharedWanted) {
+    meta = { id: wanted, name: wanted };
+    try {
+      loaded = await loadChannel(wanted);
+      meta = { ...meta, name: loaded.name, number: loaded.number, description: loaded.description };
+    } catch {
+      return emptyState(page, "That channel is off the air right now.", urls.browse(), "Browse other channels");
+    }
+  }
+  if (!meta) meta = metas.find((m) => m.id === lastChannelId()) || metas[0];
   rememberChannel(meta.id);
   const d = Number.parseInt(param("day"), 10);
   selectedDay = DAY_OFFSETS.includes(d) ? d : 0;
   document.title = `${meta.name} · CURTV`;
 
-  const [[loaded], index] = await Promise.all([loadChannels([meta]), loadShowIndex()]);
+  const [loadedArr, index] = await Promise.all([
+    loaded ? Promise.resolve([loaded]) : loadChannels([meta]),
+    loadShowIndex(),
+  ]);
+  loaded = loadedArr[0];
   if (!loaded) return emptyState(page, `${meta.name} is off the air right now.`, urls.browse(), "Browse other channels");
   channel = loaded;
   showsById = new Map(index.shows.map((s) => [s.id, s]));

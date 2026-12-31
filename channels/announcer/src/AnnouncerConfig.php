@@ -26,12 +26,19 @@ final class AnnouncerConfig
             }
         }
 
-        $config = self::applyEnvOverrides($config);
+        $systemEndpoint = is_string($config['tts']['endpoint'] ?? null) ? $config['tts']['endpoint'] : null;
 
         $channelPath = "$channelsRoot/$channelId/announcer.json";
         if (is_file($channelPath)) {
             $channelConfig = json_decode((string) file_get_contents($channelPath), true);
             if (is_array($channelConfig)) {
+                // Never honor executable paths or bearer tokens from per-channel JSON.
+                if (isset($channelConfig['writer']) && is_array($channelConfig['writer'])) {
+                    unset($channelConfig['writer']['bin']);
+                }
+                if (isset($channelConfig['tts']) && is_array($channelConfig['tts'])) {
+                    unset($channelConfig['tts']['authToken']);
+                }
                 $config = self::mergeDeep($config, $channelConfig);
             }
         } else {
@@ -42,7 +49,59 @@ final class AnnouncerConfig
             $config['enabled'] = false;
         }
 
+        // Track which endpoint the system/local authToken belongs to before
+        // applying env overrides (which always take highest precedence).
+        if (isset($config['tts']) && is_array($config['tts'])) {
+            $config['tts']['_authTokenEndpoint'] = $systemEndpoint;
+            $effectiveEndpoint = is_string($config['tts']['endpoint'] ?? null) ? $config['tts']['endpoint'] : null;
+            if ($systemEndpoint !== null && $effectiveEndpoint !== null
+                && !self::sameOrigin($systemEndpoint, $effectiveEndpoint)) {
+                unset($config['tts']['authToken']);
+            }
+        }
+
+        $envEndpoint = (string) (getenv('KOKORO_ENDPOINT') ?: '');
+        $config = self::applyEnvOverrides($config);
+        if ($envEndpoint !== '' && isset($config['tts']) && is_array($config['tts'])) {
+            $config['tts']['_authTokenEndpoint'] = $envEndpoint;
+        }
+
+        if (isset($config['mediaRoot'])) {
+            self::validateMediaRoot($config['mediaRoot']);
+        }
+
         return $config;
+    }
+
+    private static function validateMediaRoot(mixed $mediaRoot): void
+    {
+        if (!is_string($mediaRoot) || $mediaRoot === '') {
+            throw new InvalidArgumentException('Invalid mediaRoot: must be a non-empty relative path.');
+        }
+        if (str_contains($mediaRoot, "\0") || str_contains($mediaRoot, '\\') || str_starts_with($mediaRoot, '/')) {
+            throw new InvalidArgumentException("Invalid mediaRoot: '$mediaRoot' must be a relative POSIX path.");
+        }
+        foreach (explode('/', $mediaRoot) as $segment) {
+            if ($segment === '..') {
+                throw new InvalidArgumentException("Invalid mediaRoot: '$mediaRoot' may not contain '..'.");
+            }
+        }
+    }
+
+    private static function sameOrigin(string $a, string $b): bool
+    {
+        $pa = parse_url($a);
+        $pb = parse_url($b);
+        if (!is_array($pa) || !is_array($pb)) {
+            return false;
+        }
+        $sa = strtolower((string) ($pa['scheme'] ?? ''));
+        $sb = strtolower((string) ($pb['scheme'] ?? ''));
+        $ha = strtolower((string) ($pa['host'] ?? ''));
+        $hb = strtolower((string) ($pb['host'] ?? ''));
+        $portA = (int) ($pa['port'] ?? ($sa === 'https' ? 443 : 80));
+        $portB = (int) ($pb['port'] ?? ($sb === 'https' ? 443 : 80));
+        return $sa === $sb && $ha === $hb && $portA === $portB;
     }
 
     /** @return array<string,mixed> */

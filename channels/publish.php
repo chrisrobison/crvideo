@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web server and the CLI user both write these trees
 
 // channels/publish.php
@@ -178,7 +183,9 @@ function publish_main(array $argv): int
         fwrite(STDERR, "Error: invalid --window-timezone \"$tzName\": " . $e->getMessage() . "\n");
         return 1;
     }
-    $windowStartDate = isset($opt['window-start']) ? (string) $opt['window-start'] : gmdate('Y-m-d');
+    $windowStartDate = isset($opt['window-start'])
+        ? (string) $opt['window-start']
+        : (new DateTimeImmutable('now', $tz))->format('Y-m-d');
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $windowStartDate)) {
         fwrite(STDERR, "Error: --window-start must be \"YYYY-MM-DD\", got: \"$windowStartDate\"\n");
         return 1;
@@ -196,89 +203,104 @@ function publish_main(array $argv): int
     $refresh = !empty($opt['refresh-episode-set']);
     $dryRun = !empty($opt['dry-run']);
     $verbose = !empty($opt['verbose']);
+    $noAnnouncer = !empty($opt['no-announcer']);
 
-    // Fallback tier 3 for program title/description ("what this block was last
-    // published with"): read the existing schedule.json (if any) before it's
-    // overwritten and index its "programs" by block_id. With none (a first
-    // publish, or a schedule predating "programs"), ProgrammingCompiler falls
-    // through to its next tier.
-    $previousPrograms = [];
-    $existingSchedulePath = "$channelDir/schedule.json";
-    if (is_file($existingSchedulePath)) {
-        $existingSchedule = json_decode((string) file_get_contents($existingSchedulePath), true);
-        if (is_array($existingSchedule)) {
-            foreach ($existingSchedule['programs'] ?? [] as $p) {
-                $blockIdKey = is_string($p['block_id'] ?? null) ? $p['block_id'] : null;
-                if ($blockIdKey !== null && !isset($previousPrograms[$blockIdKey])) {
-                    $previousPrograms[$blockIdKey] = ['title' => $p['title'] ?? null, 'description' => $p['description'] ?? null];
+    $runCompile = static function () use (
+        $programming, $resolved, $stateDir, $channelId, $refresh, $windowStart, $windowEnd,
+        $channelDir, $channelsRoot, $channelName, $catalogPath, $metaPath, $dryRun, $verbose, $noAnnouncer,
+    ): int {
+        // Fallback tier 3 for program title/description ("what this block was last
+        // published with"): read the existing schedule.json (if any) before it's
+        // overwritten and index its "programs" by block_id. With none (a first
+        // publish, or a schedule predating "programs"), ProgrammingCompiler falls
+        // through to its next tier.
+        $previousPrograms = [];
+        $existingSchedulePath = "$channelDir/schedule.json";
+        if (is_file($existingSchedulePath)) {
+            $existingSchedule = json_decode((string) file_get_contents($existingSchedulePath), true);
+            if (is_array($existingSchedule)) {
+                foreach ($existingSchedule['programs'] ?? [] as $p) {
+                    $blockIdKey = is_string($p['block_id'] ?? null) ? $p['block_id'] : null;
+                    if ($blockIdKey !== null && !isset($previousPrograms[$blockIdKey])) {
+                        $previousPrograms[$blockIdKey] = ['title' => $p['title'] ?? null, 'description' => $p['description'] ?? null];
+                    }
                 }
             }
         }
-    }
 
-    // Resolved before compile() because ProgrammingCompiler needs
-    // defaults.minimum_lead_in: it reserves that time at the front of every
-    // occurrence it builds, not just the gaps ContinuityFiller fills afterward
-    // (see ProgrammingCompiler::compile()'s $minimumLeadInSeconds). A channel
-    // with no continuity.json reference gets 0.
-    $continuity = ContinuityResolver::resolveCatalog($catalogPath);
-    foreach ($continuity['errors'] as $e) {
-        fwrite(STDERR, "Warning: $e\n");
-    }
+        // Resolved before compile() because ProgrammingCompiler needs
+        // defaults.minimum_lead_in: it reserves that time at the front of every
+        // occurrence it builds, not just the gaps ContinuityFiller fills afterward
+        // (see ProgrammingCompiler::compile()'s $minimumLeadInSeconds). A channel
+        // with no continuity.json reference gets 0.
+        $continuity = ContinuityResolver::resolveCatalog($catalogPath);
+        foreach ($continuity['errors'] as $e) {
+            fwrite(STDERR, "Warning: $e\n");
+        }
 
-    try {
-        $compiled = ProgrammingCompiler::compile(
-            $programming, $resolved['series'], $stateDir, $channelId, $refresh, $windowStart, $windowEnd, $previousPrograms,
-            $continuity['defaults']['minimumLeadIn'],
-        );
-    } catch (Throwable $e) {
-        fwrite(STDERR, 'Error: ' . $e->getMessage() . "\n");
-        return 1;
-    }
-
-    // Fill every remaining gap (including every reserved lead-in above) with
-    // continuity occurrences, only if this channel's catalog.json references at
-    // least one continuity.json; otherwise fill() returns its input unchanged.
-    $filled = ContinuityFiller::fill(
-        $compiled['items'], $windowStart->getTimestamp(), $windowEnd->getTimestamp(), $continuity, $compiled['programs'],
-    );
-    $compiled['items'] = $filled['items'];
-    $compiled['warnings'] = [...$compiled['warnings'], ...$filled['warnings']];
-
-    PublishReporter::printSummary($channelId, $windowStart, $windowEnd, $compiled['items'], $compiled['warnings'], $dryRun, $verbose);
-
-    if (!$dryRun) {
-        ScheduleWriter::writeSchedule(
-            "$channelDir/schedule.json", $channelName, $compiled['items'], $windowStart, $windowEnd, $compiled['episodeSets'], $compiled['programs'],
-        );
-        ScheduleWriter::updateAnchor($metaPath, $windowStart);
-
-        // AI continuity announcer: enqueue-only. It never calls an AI writer or
-        // Kokoro here, so it can't slow or fail compilation (channels/announce-
-        // worker.php does that work asynchronously). Opt-in per channel via
-        // announcer.json. A failure here is reported but never fails an otherwise
-        // successful publish; the schedule is already written and valid.
         try {
-            $announcerRoot = PUBLISH_ROOT . '/announcer';
-            $seriesRoot = dirname(PUBLISH_ROOT) . '/series';
-            $pipeline = new AnnouncerPipeline($channelsRoot, $announcerRoot, $seriesRoot, dirname(PUBLISH_ROOT));
-            $announcerResult = $pipeline->enqueueForSchedule($channelId);
-            if (!empty($announcerResult['enabled'])) {
-                if (isset($announcerResult['error'])) {
-                    fwrite(STDERR, "Warning: announcer enqueue step: {$announcerResult['error']}\n");
-                } else {
-                    printf(
-                        "Announcer: %d enqueued, %d reused (of %d eligible transition(s)). Run channels/announce-worker.php to process the queue.\n",
-                        $announcerResult['enqueued'], $announcerResult['reused'], $announcerResult['contexts'],
-                    );
+            $compiled = ProgrammingCompiler::compile(
+                $programming, $resolved['series'], $stateDir, $channelId, $refresh, $windowStart, $windowEnd, $previousPrograms,
+                $continuity['defaults']['minimumLeadIn'],
+                !$dryRun,
+            );
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Error: ' . $e->getMessage() . "\n");
+            return 1;
+        }
+
+        // Fill every remaining gap (including every reserved lead-in above) with
+        // continuity occurrences, only if this channel's catalog.json references at
+        // least one continuity.json; otherwise fill() returns its input unchanged.
+        $filled = ContinuityFiller::fill(
+            $compiled['items'], $windowStart->getTimestamp(), $windowEnd->getTimestamp(), $continuity, $compiled['programs'],
+        );
+        $compiled['items'] = $filled['items'];
+        $compiled['warnings'] = [...$compiled['warnings'], ...$filled['warnings']];
+
+        PublishReporter::printSummary($channelId, $windowStart, $windowEnd, $compiled['items'], $compiled['warnings'], $dryRun, $verbose);
+
+        if (!$dryRun) {
+            ScheduleWriter::writeSchedule(
+                "$channelDir/schedule.json", $channelName, $compiled['items'], $windowStart, $windowEnd, $compiled['episodeSets'], $compiled['programs'],
+            );
+            ScheduleWriter::updateAnchor($metaPath, $windowStart);
+
+            if (!$noAnnouncer) {
+                // AI continuity announcer: enqueue-only. It never calls an AI writer or
+                // Kokoro here, so it can't slow or fail compilation (channels/announce-
+                // worker.php does that work asynchronously). Opt-in per channel via
+                // announcer.json. A failure here is reported but never fails an otherwise
+                // successful publish; the schedule is already written and valid.
+                try {
+                    $announcerRoot = PUBLISH_ROOT . '/announcer';
+                    $seriesRoot = dirname($channelsRoot) . '/series';
+                    $pipeline = new AnnouncerPipeline($channelsRoot, $announcerRoot, $seriesRoot, dirname(PUBLISH_ROOT));
+                    $announcerResult = $pipeline->enqueueForSchedule($channelId);
+                    if (!empty($announcerResult['enabled'])) {
+                        if (isset($announcerResult['error'])) {
+                            fwrite(STDERR, "Warning: announcer enqueue step: {$announcerResult['error']}\n");
+                        } else {
+                            printf(
+                                "Announcer: %d enqueued, %d reused (of %d eligible transition(s)). Run channels/announce-worker.php to process the queue.\n",
+                                $announcerResult['enqueued'], $announcerResult['reused'], $announcerResult['contexts'],
+                            );
+                        }
+                    }
+                } catch (Throwable $e) {
+                    fwrite(STDERR, 'Warning: announcer enqueue step failed (the schedule itself was still published successfully): ' . $e->getMessage() . "\n");
                 }
             }
-        } catch (Throwable $e) {
-            fwrite(STDERR, 'Warning: announcer enqueue step failed (the schedule itself was still published successfully): ' . $e->getMessage() . "\n");
         }
-    }
 
-    return 0;
+        return 0;
+    };
+
+    if ($dryRun) {
+        return $runCompile();
+    }
+    require_once dirname(PUBLISH_ROOT) . '/server/lib/JsonFile.php';
+    return (int) JsonFile::withLock("$stateDir/.lock", $runCompile);
 }
 
 if (PHP_SAPI === 'cli' && realpath($argv[0] ?? '') === __FILE__) {

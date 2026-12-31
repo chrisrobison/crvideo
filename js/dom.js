@@ -15,16 +15,36 @@ export function statusLine() {
   return { say, run };
 }
 
-/** JSON API calls with the session's CSRF token. */
+/** JSON API calls with the session's CSRF token (single-flight fetch + 1 retry on 403 CSRF). */
 export function api(sessionUrl) {
   let csrf = null;
-  async function request(url, payload) {
-    if (payload && csrf === null) await request(sessionUrl);
+  let csrfPromise = null;
+  async function ensureCsrf() {
+    if (!csrfPromise) {
+      csrfPromise = (async () => {
+        const r = await fetch(sessionUrl, { cache: "no-store" });
+        const body = await r.json().catch(() => null);
+        if (!r.ok || !body || body.ok === false) {
+          throw new Error(body?.error || `Request failed (HTTP ${r.status})`);
+        }
+        if (body.csrf) csrf = body.csrf;
+        return csrf;
+      })().finally(() => { csrfPromise = null; });
+    }
+    return csrfPromise;
+  }
+  async function request(url, payload, retried = false) {
+    if (payload && csrf === null) await ensureCsrf();
     const r = await fetch(url, payload
       ? { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf ?? "" }, body: JSON.stringify(payload) }
       : { cache: "no-store" });
     const body = await r.json().catch(() => null);
-    if (!r.ok || !body) throw new Error(body?.error || `Request failed (HTTP ${r.status})`);
+    if (payload && r.status === 403 && !retried && /csrf|token/i.test(body?.error || "")) {
+      csrf = null;
+      await ensureCsrf();
+      return request(url, payload, true);
+    }
+    if (!r.ok || !body || body.ok === false) throw new Error(body?.error || `Request failed (HTTP ${r.status})`);
     if (body.csrf) csrf = body.csrf;
     return body;
   }

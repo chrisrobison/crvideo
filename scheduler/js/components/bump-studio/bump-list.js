@@ -6,6 +6,7 @@ import { escapeHtml, toast } from "../../utils.js";
 import { studioStore as store, changeOf } from "./bump-studio-store.js";
 import { TOPICS, subscribe } from "../../../../js/bus.js";
 import { studioCSS, icons, makeThumb } from "./studio-ui.js";
+import { safeCssColor } from "../ui-kit.js";
 import { DEFAULT_BUMP_DURATION } from "./bump-model.js";
 
 class BumpList extends HTMLElement {
@@ -133,7 +134,9 @@ class BumpList extends HTMLElement {
     const bg = bump.background || {};
     if (bg.type === "color") {
       const d = document.createElement("div");
-      d.style.cssText = `width:100%;height:100%;background:${bg.color || "#14213d"}`;
+      d.style.width = "100%";
+      d.style.height = "100%";
+      d.style.background = safeCssColor(bg.color, "#14213d");
       return d;
     }
     const key = `${bump.id || "__new"}:${bg.type}:${bg.url}`; // per bump: a DOM node can only live in one card

@@ -150,7 +150,7 @@ const statusOf = (show, channelId = null) => {
 function render() {
   const t = now();
   if (!ui.results || !state) return;
-  const rows = filterShows(shows, (s) => statusOf(s), { q: state.q, channel: state.ch, airing: state.airing, channelNameOf, nowSec: t });
+  const rows = filterShows(shows, (s) => statusOf(s, state.ch || null), { q: state.q, channel: state.ch, airing: state.airing, channelNameOf, nowSec: t });
   ui.count.textContent = `${rows.length} show${rows.length === 1 ? "" : "s"}`;
   for (const [v, b] of ui.viewButtons) b.setAttribute("aria-pressed", String(v === state.view));
 

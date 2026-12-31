@@ -95,6 +95,36 @@ final class FinderBuilderTest
         Assert::true(mb_strlen($out) <= 51 && str_ends_with($out, '…') && !str_contains($out, 'wor…'));
     }
 
+    public function testSourceFingerprintChangesOnAddEditAndDelete(): void
+    {
+        $builder = new FinderBuilder($this->root);
+        $base = $builder->sourceFingerprint();
+        Assert::same($base, $builder->index()['source_fingerprint']);
+
+        // Edit an existing file (different content length / mtime).
+        $seriesPath = $this->root . '/series/one/series.json';
+        $edited = json_decode((string) file_get_contents($seriesPath), true);
+        $edited['description'] .= ' Extra note.';
+        file_put_contents($seriesPath, json_encode($edited));
+        clearstatcache(true, $seriesPath);
+        $afterEdit = $builder->sourceFingerprint();
+        Assert::true($afterEdit !== $base, 'editing a source file must change sourceFingerprint');
+
+        // Add a new file.
+        $addedPath = $this->root . '/channels/gamma/meta.json';
+        $this->write('channels/gamma/meta.json', ['number' => 3, 'name' => 'Gamma']);
+        clearstatcache();
+        $afterAdd = $builder->sourceFingerprint();
+        Assert::true($afterAdd !== $afterEdit, 'adding a source file must change sourceFingerprint');
+
+        // Delete the added file.
+        unlink($addedPath);
+        rmdir(dirname($addedPath));
+        clearstatcache();
+        $afterDelete = $builder->sourceFingerprint();
+        Assert::same($afterEdit, $afterDelete, 'deleting an added file must invalidate and revert sourceFingerprint');
+    }
+
     private function write(string $rel, array $data): void
     {
         $path = $this->root . '/' . $rel;

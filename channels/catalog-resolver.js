@@ -42,7 +42,11 @@ export const MAX_SERIES_DEPTH = 1;
 /** Default JSON fetcher. Tests and non-browser callers pass their own. */
 export async function fetchJson(url) {
   const r = await fetch(url, { cache: "no-cache" });
-  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  if (!r.ok) {
+    const err = new Error(`${url}: HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
   return r.json();
 }
 

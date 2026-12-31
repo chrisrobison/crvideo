@@ -18,6 +18,8 @@ declare(strict_types=1);
 // actually needs real mutual exclusion, since JobQueue's rename()-based
 // claims already make the jobs themselves safe to run concurrently.
 
+require_once dirname(__DIR__, 3) . '/server/lib/JsonFile.php';
+
 final class AnnouncementManifestWriter
 {
     private const TYPE_SUFFIX = [
@@ -44,13 +46,7 @@ final class AnnouncementManifestWriter
     public static function upsert(string $channelDir, array $record): void
     {
         $path = self::path($channelDir);
-        $lockPath = $path . '.lock';
-        $lockFh = fopen($lockPath, 'c');
-        if ($lockFh === false) {
-            throw new RuntimeException("Could not open lock file: $lockPath");
-        }
-        flock($lockFh, LOCK_EX);
-        try {
+        JsonFile::withLock($path . '.lock', static function () use ($path, $record): void {
             $manifest = self::read($path);
             $id = (string) $record['id'];
             $found = false;
@@ -66,11 +62,8 @@ final class AnnouncementManifestWriter
                 $manifest['announcements'][] = $record;
             }
             $manifest['updatedAt'] = gmdate('c');
-            self::atomicWriteJson($path, $manifest);
-        } finally {
-            flock($lockFh, LOCK_UN);
-            fclose($lockFh);
-        }
+            JsonFile::writeAtomic($path, $manifest, backup: true);
+        });
     }
 
     /** Removes manifest entries whose id is not in $validIds -- garbage
@@ -79,13 +72,7 @@ final class AnnouncementManifestWriter
     public static function pruneExcept(string $channelDir, array $validIds): int
     {
         $path = self::path($channelDir);
-        $lockPath = $path . '.lock';
-        $lockFh = fopen($lockPath, 'c');
-        if ($lockFh === false) {
-            throw new RuntimeException("Could not open lock file: $lockPath");
-        }
-        flock($lockFh, LOCK_EX);
-        try {
+        return (int) JsonFile::withLock($path . '.lock', static function () use ($path, $validIds): int {
             $manifest = self::read($path);
             $before = count($manifest['announcements']);
             $manifest['announcements'] = array_values(array_filter(
@@ -95,13 +82,10 @@ final class AnnouncementManifestWriter
             $removed = $before - count($manifest['announcements']);
             if ($removed > 0) {
                 $manifest['updatedAt'] = gmdate('c');
-                self::atomicWriteJson($path, $manifest);
+                JsonFile::writeAtomic($path, $manifest, backup: true);
             }
             return $removed;
-        } finally {
-            flock($lockFh, LOCK_UN);
-            fclose($lockFh);
-        }
+        });
     }
 
     /** @return array{schema_version:int, announcements:list<array<string,mixed>>, updatedAt?:string} */
@@ -110,33 +94,10 @@ final class AnnouncementManifestWriter
         if (!is_file($path)) {
             return ['schema_version' => 1, 'announcements' => []];
         }
-        $data = json_decode((string) file_get_contents($path), true);
+        $data = JsonFile::read($path);
         if (!is_array($data) || !isset($data['announcements']) || !is_array($data['announcements'])) {
             return ['schema_version' => 1, 'announcements' => []];
         }
         return $data;
-    }
-
-    private static function atomicWriteJson(string $path, array $data): void
-    {
-        $dir = dirname($path);
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new RuntimeException("Failed to create directory: $dir");
-        }
-        if (is_file($path) && !copy($path, $path . '.bak')) {
-            throw new RuntimeException("Failed to back up existing file before overwriting: $path.bak");
-        }
-        $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($json === false) {
-            throw new RuntimeException("Failed to encode JSON for: $path");
-        }
-        $tmp = $path . '.' . getmypid() . '.' . mt_rand(1000, 9999) . '.tmp';
-        if (file_put_contents($tmp, $json . "\n") === false) {
-            throw new RuntimeException("Failed to write temp file: $tmp");
-        }
-        if (!rename($tmp, $path)) {
-            @unlink($tmp);
-            throw new RuntimeException("Failed to finalize write for: $path");
-        }
     }
 }

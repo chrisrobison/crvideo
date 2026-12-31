@@ -143,19 +143,16 @@ final class ContinuityFiller
     }
 
     /**
-     * Splits [start,end) into [segStart,segEnd) pairs, cut wherever one
-     * program's effective window ends and/or another begins; the same
-     * algorithm as ScheduleWriter::writeSchedule()'s `$splitGapByPrograms`. A
-     * sub-interval in unscheduled time (outside every program) is returned as
-     * its own segment, never merged across a boundary with one inside a
-     * program's window.
+     * Splits [start,end) into [segStart,segEnd,ownerOccurrenceId] triples, cut
+     * wherever one program's effective window ends and/or another begins.
+     * Shared by ContinuityFiller and ScheduleWriter.
      * @param list<array{occurrence_id:string,start:int,end:int}> $programs
-     * @return list<array{0:int,1:int}>
+     * @return list<array{0:int,1:int,2:?string}>
      */
-    private static function splitByProgramBoundaries(int $start, int $end, array $programs): array
+    public static function splitGapAcrossPrograms(int $start, int $end, array $programs): array
     {
         if (!$programs) {
-            return [[$start, $end]];
+            return [[$start, $end, null]];
         }
         $segments = [];
         $cursor = $start;
@@ -184,10 +181,22 @@ final class ContinuityFiller
                 }
                 $segEnd = $nextStart;
             }
-            $segments[] = [$cursor, $segEnd];
+            $segments[] = [$cursor, $segEnd, $owner['occurrence_id'] ?? null];
             $cursor = $segEnd;
         }
         return $segments;
+    }
+
+    /**
+     * @param list<array{occurrence_id:string,start:int,end:int}> $programs
+     * @return list<array{0:int,1:int}>
+     */
+    private static function splitByProgramBoundaries(int $start, int $end, array $programs): array
+    {
+        return array_map(
+            static fn (array $seg): array => [$seg[0], $seg[1]],
+            self::splitGapAcrossPrograms($start, $end, $programs),
+        );
     }
 
     /** @return list<array<string,mixed>> */

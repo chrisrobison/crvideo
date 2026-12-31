@@ -66,8 +66,9 @@ final class Admin
             case 'set_plan':
                 $org = Db::one('SELECT id FROM organizations WHERE public_id = ?', [(string) ($body['org_id'] ?? '')]) ?? throw new ApiError('No such organization.', 404);
                 $plan = ($body['plan'] ?? '') === '' ? null : (string) $body['plan'];
+                $kind = ($body['kind'] ?? null) === 'storage' || ($plan !== null && str_starts_with($plan, 'storage_')) ? 'storage' : 'plan';
                 $days = (int) ($body['days'] ?? 0);
-                Billing::override((int) $org['id'], $plan, $days > 0 ? time() + $days * 86400 : null, Input::string($body, 'note', 250), (int) $user['id']);
+                Billing::override((int) $org['id'], $plan, $days > 0 ? time() + $days * 86400 : null, Input::string($body, 'note', 250), (int) $user['id'], $kind);
                 return [];
             case 'lineup':
                 Lineups::save($user, $body);

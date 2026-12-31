@@ -170,4 +170,43 @@ final class ScheduleWriterTest
         Assert::notNull($gap);
         Assert::true(!isset($gap['program_id']), 'a genuine inter-program gap must never be mislabeled as part of a program');
     }
+
+    public function testWritesSiblingEpgJsonWithPlayableFlagOnVideoItems(): void
+    {
+        $dir = sys_get_temp_dir() . '/schedule-writer-epg-' . bin2hex(random_bytes(4));
+        mkdir($dir, 0775, true);
+        $schedulePath = $dir . '/schedule.json';
+        $epgPath = $dir . '/epg.json';
+        try {
+            $windowStart = $this->utc('2026-11-02T00:00:00Z');
+            $start = $windowStart->getTimestamp();
+            $items = [
+                $this->videoItem('e1', $start, $start + 600, 'p@' . $start),
+                ['start' => $start + 600, 'end' => $start + 620, 'kind' => 'continuity', 'id' => 'c1', 'template' => 'generic', 'next_program_id' => null],
+            ];
+            $programs = [$this->program('p@' . $start, 'p', $start, $start + 600, 'Show P')];
+            ScheduleWriter::writeSchedule($schedulePath, 'Chan', $items, $windowStart, $windowStart->modify('+1800 seconds'), [], $programs);
+
+            Assert::true(is_file($epgPath), 'sibling epg.json must be written');
+            $epg = json_decode((string) file_get_contents($epgPath), true);
+            Assert::same('Chan', $epg['channel']);
+            Assert::same($windowStart->format('c'), $epg['anchor']);
+            $epgItems = $epg['blocks'][0]['items'];
+            Assert::count(3, $epgItems);
+            Assert::same('video', $epgItems[0]['type']);
+            Assert::same(true, $epgItems[0]['playable']);
+            Assert::true(!isset($epgItems[0]['source']), 'epg.json omits heavy source payloads');
+            Assert::same('continuity', $epgItems[1]['type']);
+            Assert::same(false, $epgItems[1]['playable']);
+            Assert::same('gap', $epgItems[2]['type']);
+            Assert::same(false, $epgItems[2]['playable']);
+        } finally {
+            foreach ([$schedulePath, $schedulePath . '.bak', $epgPath] as $f) {
+                if (is_file($f)) {
+                    unlink($f);
+                }
+            }
+            rmdir($dir);
+        }
+    }
 }

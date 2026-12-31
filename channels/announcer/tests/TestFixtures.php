@@ -63,7 +63,7 @@ final class TestFixtures
         ]));
 
         $schedule = [
-            '_publish' => ['window' => ['start' => '2026-01-01T00:00:00+00:00']],
+            '_publish' => ['window' => ['start' => gmdate('c', time() + 3600)]],
             'blocks' => [[
                 'items' => [
                     ['type' => 'video', 'id' => 'ep-1', 'start' => 0, 'duration' => 100, 'title' => 'Ep1 raw video title', 'program_id' => 'block-a@0'],

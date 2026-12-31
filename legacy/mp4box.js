@@ -32,11 +32,18 @@ export function* walkBoxes(buffer, start = 0, end = buffer.byteLength) {
   while (pos + 8 <= end) {
     const h = readBoxHeader(view, pos);
     if (!h) break;
+    if (Number.isFinite(h.size) && (h.size < h.headerSize || h.size > end - pos)) {
+      const clampedEnd = Number.isFinite(h.size) && h.size >= h.headerSize ? pos + h.size : end;
+      if (Number.isFinite(h.size) && h.size >= h.headerSize) {
+        yield { type: h.type, start: pos, headerSize: h.headerSize, contentStart: pos + h.headerSize, end: clampedEnd, complete: false };
+      }
+      break;
+    }
     const boxEnd = Number.isFinite(h.size) ? pos + h.size : end;
     const complete = boxEnd <= end;
     yield { type: h.type, start: pos, headerSize: h.headerSize, contentStart: pos + h.headerSize, end: boxEnd, complete };
     if (!complete) break; // box extends past what's been fetched — caller should fetch more and retry
-    if (!Number.isFinite(h.size) || h.size < 8) break;
+    if (!Number.isFinite(h.size) || h.size < h.headerSize) break;
     pos += h.size;
   }
 }
@@ -86,12 +93,14 @@ function hex2(n) { return n.toString(16).padStart(2, "0"); }
 // but the last byte). Scanning bytes for a literal tag value without walking
 // this structure will find the wrong byte as soon as any earlier field
 // happens to contain that value, so this walks it properly.
-function readDescriptorLength(bytes, pos) {
-  let len = 0, b;
+function readDescriptorLength(bytes, pos, end = bytes.length) {
+  let len = 0, b = 0, count = 0;
   do {
+    if (pos >= end || count >= 5) return { len: -1, pos };
     b = bytes[pos++];
     len = (len << 7) | (b & 0x7f);
-  } while ((b & 0x80) && pos < bytes.length);
+    count++;
+  } while (b & 0x80);
   return { len, pos };
 }
 
@@ -99,8 +108,10 @@ function findDescriptor(bytes, start, end, wantTag) {
   let pos = start;
   while (pos < end) {
     const tag = bytes[pos++];
-    const { len, pos: afterLen } = readDescriptorLength(bytes, pos);
+    const { len, pos: afterLen } = readDescriptorLength(bytes, pos, end);
+    if (len < 0) return null;
     pos = afterLen;
+    if (pos > end) return null;
     if (tag === wantTag) return { start: pos, end: Math.min(pos + len, end) };
     pos += len;
   }
@@ -109,17 +120,23 @@ function findDescriptor(bytes, start, end, wantTag) {
 
 /** Read the AudioObjectType (top 5 bits of the AudioSpecificConfig) out of an `esds` box. Returns null if not found. */
 function readAacAudioObjectType(buffer, esds) {
-  const bytes = new Uint8Array(buffer, esds.contentStart + 4, esds.end - (esds.contentStart + 4)); // +4 skips esds version/flags
+  const start = esds.contentStart + 4;
+  if (start >= esds.end || esds.end > buffer.byteLength) return null;
+  const bytes = new Uint8Array(buffer, start, esds.end - start); // +4 skips esds version/flags
   const es = findDescriptor(bytes, 0, bytes.length, 0x03); // ES_DescrTag
-  if (!es) return null;
+  if (!es || es.start + 3 > es.end) return null;
   const flags = bytes[es.start + 2];
   let pos = es.start + 3; // past ES_ID(2) + flags(1)
   if (flags & 0x80) pos += 2; // streamDependenceFlag -> dependsOn_ES_ID
-  if (flags & 0x40) pos += 1 + bytes[pos]; // URL_Flag -> URLlength + URLstring
+  if (flags & 0x40) {
+    if (pos >= es.end) return null;
+    pos += 1 + bytes[pos]; // URL_Flag -> URLlength + URLstring
+  }
   if (flags & 0x20) pos += 2; // OCRstreamFlag -> OCR_ES_Id
+  if (pos >= es.end) return null;
 
   const decConfig = findDescriptor(bytes, pos, es.end, 0x04); // DecoderConfigDescrTag
-  if (!decConfig) return null;
+  if (!decConfig || decConfig.start + 13 >= decConfig.end) return null;
   const decSpecific = findDescriptor(bytes, decConfig.start + 13, decConfig.end, 0x05); // DecSpecificInfoTag (13 = fixed fields before it)
   if (!decSpecific || decSpecific.start >= bytes.length) return null;
   return bytes[decSpecific.start] >> 3;
@@ -129,17 +146,20 @@ function readAacAudioObjectType(buffer, esds) {
 function codecStringForSampleEntry(buffer, view, stsd) {
   // stsd: version(1)+flags(3) + entry_count(4), then sample entries
   const entryCountOffset = stsd.contentStart + 4;
+  if (entryCountOffset + 4 > stsd.end) return null;
   for (const box of walkBoxes(buffer, entryCountOffset + 4, stsd.end)) {
     if (box.type === "avc1" || box.type === "avc3") {
       // avc1 box: 78 bytes of fixed fields, then child boxes incl. avcC
-      const avcC = findChild(buffer, "avcC", box.contentStart + 78, box.end);
-      if (avcC) {
-        const p = avcC.contentStart;
-        // avcC: version(1) profile(1) compat(1) level(1) ...
-        const profile = view.getUint8(p + 1);
-        const compat = view.getUint8(p + 2);
-        const level = view.getUint8(p + 3);
-        return `avc1.${hex2(profile)}${hex2(compat)}${hex2(level)}`;
+      if (box.contentStart + 78 <= box.end) {
+        const avcC = findChild(buffer, "avcC", box.contentStart + 78, box.end);
+        if (avcC && avcC.contentStart + 4 <= avcC.end) {
+          const p = avcC.contentStart;
+          // avcC: version(1) profile(1) compat(1) level(1) ...
+          const profile = view.getUint8(p + 1);
+          const compat = view.getUint8(p + 2);
+          const level = view.getUint8(p + 3);
+          return `avc1.${hex2(profile)}${hex2(compat)}${hex2(level)}`;
+        }
       }
       return "avc1";
     }
@@ -148,10 +168,12 @@ function codecStringForSampleEntry(buffer, view, stsd) {
     }
     if (box.type === "mp4a") {
       // mp4a box: 28 bytes fixed fields, then child boxes incl. esds
-      const esds = findChild(buffer, "esds", box.contentStart + 28, box.end);
-      if (esds) {
-        const audioObjectType = readAacAudioObjectType(buffer, esds);
-        if (audioObjectType != null) return `mp4a.40.${audioObjectType}`;
+      if (box.contentStart + 28 <= box.end) {
+        const esds = findChild(buffer, "esds", box.contentStart + 28, box.end);
+        if (esds) {
+          const audioObjectType = readAacAudioObjectType(buffer, esds);
+          if (audioObjectType != null) return `mp4a.40.${audioObjectType}`;
+        }
       }
       return "mp4a.40.2"; // reasonable default (AAC-LC)
     }
@@ -187,19 +209,19 @@ export function parseInitSegment(buffer) {
   for (const trak of traks) {
     const tkhd = findChild(buffer, "tkhd", trak.contentStart, trak.end);
     const mdia = findChild(buffer, "mdia", trak.contentStart, trak.end);
-    if (!tkhd || !mdia) continue;
+    if (!tkhd || !mdia || tkhd.contentStart + 1 > tkhd.end) continue;
     const version = view.getUint8(tkhd.contentStart);
-    const trackId = version === 1
-      ? view.getUint32(tkhd.contentStart + 20)
-      : view.getUint32(tkhd.contentStart + 12);
+    const trackIdOffset = tkhd.contentStart + (version === 1 ? 20 : 12);
+    if (trackIdOffset + 4 > tkhd.end) continue;
+    const trackId = view.getUint32(trackIdOffset);
 
     const mdhd = findChild(buffer, "mdhd", mdia.contentStart, mdia.end);
-    if (!mdhd) continue;
+    if (!mdhd || mdhd.contentStart + 1 > mdhd.end) continue;
     const mdhdVersion = view.getUint8(mdhd.contentStart);
-    const timescale = mdhdVersion === 1
-      ? view.getUint32(mdhd.contentStart + 20)
-      : view.getUint32(mdhd.contentStart + 12);
-    timescales[trackId] = timescale;
+    const timescaleOffset = mdhd.contentStart + (mdhdVersion === 1 ? 20 : 12);
+    if (timescaleOffset + 4 > mdhd.end) continue;
+    const timescale = view.getUint32(timescaleOffset);
+    if (timescale > 0) timescales[trackId] = timescale;
 
     const stbl = findPath(buffer, mdia, ["minf", "stbl"]);
     const stsd = stbl && findChild(buffer, "stsd", stbl.contentStart, stbl.end);
@@ -215,13 +237,16 @@ export function parseInitSegment(buffer) {
 
   const mvhd = findChild(buffer, "mvhd", moov.contentStart, moov.end);
   let duration = null;
-  if (mvhd) {
+  if (mvhd && mvhd.contentStart + 1 <= mvhd.end) {
     const v = view.getUint8(mvhd.contentStart);
-    const movieTimescale = v === 1 ? view.getUint32(mvhd.contentStart + 20) : view.getUint32(mvhd.contentStart + 12);
-    const rawDuration = v === 1
-      ? Number(view.getBigUint64(mvhd.contentStart + 24))
-      : view.getUint32(mvhd.contentStart + 16);
-    if (movieTimescale > 0 && Number.isFinite(rawDuration)) duration = rawDuration / movieTimescale;
+    const minEnd = mvhd.contentStart + (v === 1 ? 32 : 20);
+    if (minEnd <= mvhd.end) {
+      const movieTimescale = v === 1 ? view.getUint32(mvhd.contentStart + 20) : view.getUint32(mvhd.contentStart + 12);
+      const rawDuration = v === 1
+        ? Number(view.getBigUint64(mvhd.contentStart + 24))
+        : view.getUint32(mvhd.contentStart + 16);
+      if (movieTimescale > 0 && Number.isFinite(rawDuration)) duration = rawDuration / movieTimescale;
+    }
   }
 
   return {
@@ -259,7 +284,7 @@ export function scanForMoof(buffer, searchStart, searchEnd) {
     const boxStart = i - 4;
     if (boxStart < 0) continue;
     const h = readBoxHeader(view, boxStart);
-    if (!h || h.type !== "moof" || !Number.isFinite(h.size) || h.size < 8) continue;
+    if (!h || h.type !== "moof" || !Number.isFinite(h.size) || h.size < h.headerSize || h.size > bytes.length - boxStart) continue;
     const nextPos = boxStart + h.size;
     if (nextPos + 8 <= bytes.length) {
       const nh = readBoxHeader(view, nextPos);
@@ -291,9 +316,10 @@ export function findFragments(buffer, windowStart, windowEnd, timescales, primar
     for (const traf of childList(buffer, moof, "traf")) {
       const tfhd = findChild(buffer, "tfhd", traf.contentStart, traf.end);
       const tfdt = findChild(buffer, "tfdt", traf.contentStart, traf.end);
-      if (!tfhd || !tfdt) continue;
+      if (!tfhd || !tfdt || tfhd.contentStart + 8 > tfhd.end || tfdt.contentStart + 8 > tfdt.end) continue;
       const trackId = view.getUint32(tfhd.contentStart + 4);
       const tfdtVersion = view.getUint8(tfdt.contentStart);
+      if (tfdtVersion === 1 && tfdt.contentStart + 12 > tfdt.end) continue;
       const baseMediaDecodeTime = tfdtVersion === 1
         ? Number(view.getBigUint64(tfdt.contentStart + 4))
         : view.getUint32(tfdt.contentStart + 4);

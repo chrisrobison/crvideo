@@ -175,6 +175,13 @@ final class Moderation
     public static function unblock(string $key, ?int $actorId): void
     {
         Db::run('DELETE FROM blocked_keys WHERE key_hash = ?', [hash('sha256', $key)]);
+        if (str_starts_with($key, 'asset:')) {
+            $asset = Db::one('SELECT etag, bytes FROM media_assets WHERE public_id = ?', [substr($key, 6)]);
+            if (($asset['etag'] ?? null) !== null) {
+                $contentKey = "file:{$asset['etag']}:{$asset['bytes']}";
+                Db::run('DELETE FROM blocked_keys WHERE key_hash = ?', [hash('sha256', $contentKey)]);
+            }
+        }
         Audit::log('content.unblock', $actorId, null, mb_substr($key, 0, 190));
     }
 

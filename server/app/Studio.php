@@ -46,7 +46,7 @@ final class Studio
             'scheduled' => Db::all('SELECT id, publish_at, error FROM scheduled_publishes WHERE channel_id = ? AND done_at IS NULL ORDER BY publish_at', [$channel['id']]),
             'branding' => array_intersect_key(
                 self::readJson("$ws/channels/{$channel['slug']}/meta.json") ?? [],
-                array_flip(['name', 'description', 'category', 'tags', 'editorial_statement', 'programmer', 'logo', 'regions', 'technical_requirements']),
+                array_flip(['name', 'description', 'category', 'tags', 'editorial_statement', 'programmer', 'logo', 'theme', 'regions', 'technical_requirements']),
             ),
             'blocks' => $programming['blocks'] ?? [],
             'viewers' => $viewers,
@@ -342,12 +342,17 @@ final class Studio
                 if (is_file($own) && (!is_file("$dir/schedule.json") || filemtime($own) >= filemtime("$dir/schedule.json"))) {
                     $argv[] = '--refresh-episode-set';
                 }
+                if (((int) (Orgs::plan($channel['plan'])['announcements_per_month'] ?? 0)) <= 0) {
+                    $argv[] = '--no-announcer';
+                }
                 $run = admin_run_subprocess($argv);
                 if ($run['exitCode'] !== 0) {
                     error_log('curtv publish: ' . $run['stderr']);
                     throw new ApiError('Publishing failed; check the programming blocks.');
                 }
                 self::snapshot($dir);
+                $published = self::readJson("$dir/schedule.json");
+                self::syncChannelAssets((int) $channel['id'], $published ?? []);
                 return ['mode' => 'programmed'];
             }
             if (($series['episodes'] ?? []) === []) {
@@ -364,10 +369,37 @@ final class Studio
             }
             admin_atomic_write_json("$dir/schedule.json", $schedule);
             self::snapshot($dir);
+            self::syncChannelAssets((int) $channel['id'], $schedule);
             return ['mode' => 'loop'];
         });
         Audit::log('channel.publish', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
         return $result;
+    }
+
+    /** Indexes every managed-storage asset ID referenced in a channel's schedule.json
+     *  so media.php can authorize playback in O(1) without reading schedule.json. */
+    public static function syncChannelAssets(int $channelId, array $schedule): void
+    {
+        $assets = [];
+        array_walk_recursive($schedule, static function ($value, $key) use (&$assets): void {
+            if (!is_string($value)) {
+                return;
+            }
+            if ($key === 'asset_id' && preg_match('/^[0-9a-f]{32}$/', $value) === 1) {
+                $assets[$value] = true;
+            } elseif (preg_match_all('#cloud://([0-9a-f]{32})\.[a-z0-9]{2,5}#i', $value, $matches) > 0) {
+                foreach ($matches[1] as $id) {
+                    $assets[strtolower($id)] = true;
+                }
+            }
+        });
+        Db::transaction(static function () use ($channelId, $assets): void {
+            Db::run('DELETE FROM channel_assets WHERE channel_id = ?', [$channelId]);
+            foreach (array_keys($assets) as $assetId) {
+                Db::run('INSERT IGNORE INTO channel_assets (channel_id, asset_public_id) VALUES (?, ?)', [$channelId, $assetId]);
+            }
+            Db::run('UPDATE channels SET assets_indexed = 1 WHERE id = ?', [$channelId]);
+        });
     }
 
     private static function loopSchedule(string $name, array $episodes): array
@@ -387,7 +419,7 @@ final class Studio
         return ['_studio' => 'loop', 'schema_version' => 2, 'channel' => $name, 'blocks' => [['block' => 1, 'type' => 'normal', 'duration' => $at, 'items' => $items]]];
     }
 
-    private static function snapshot(string $dir): void
+    public static function snapshot(string $dir): void
     {
         if (!is_dir("$dir/history")) {
             mkdir("$dir/history", 0770);
@@ -414,11 +446,13 @@ final class Studio
         if (!is_string($version) || preg_match('/^\d+-[0-9a-f]{6}$/', $version) !== 1) {
             throw new ApiError('Unknown version.', 404);
         }
-        Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $version): void {
+        $schedule = Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel, $version): array {
             $dir = "$ws/channels/{$channel['slug']}";
             $schedule = self::readJson("$dir/history/$version.json") ?? throw new ApiError('Unknown version.', 404);
             admin_atomic_write_json("$dir/schedule.json", $schedule);
+            return $schedule;
         });
+        self::syncChannelAssets((int) $channel['id'], $schedule);
         Audit::log('channel.rollback', (int) $user['id'], (int) $channel['org_id'], "{$channel['public_id']}:$version");
         return ['version' => $version];
     }

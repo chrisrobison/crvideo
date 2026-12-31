@@ -115,6 +115,20 @@ function bump_admin_unique_id(string $base, string $bumpsDir): string
     return substr($base, 0, 56) . "-$n";
 }
 
+const BUMP_ADMIN_COLOR_PATTERN = '/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/';
+const BUMP_ADMIN_SUBDIR_EXTS = [
+    'video' => ['mp4', 'webm', 'mov', 'm4v'],
+    'images' => ['jpg', 'jpeg', 'png', 'webp', 'gif'],
+    'music' => ['mp3', 'm4a', 'ogg', 'wav'],
+    'ambience' => ['mp3', 'm4a', 'ogg', 'wav'],
+    'announcements' => ['mp3'],
+];
+
+function bump_admin_valid_color(mixed $color): bool
+{
+    return is_string($color) && preg_match(BUMP_ADMIN_COLOR_PATTERN, $color) === 1;
+}
+
 /** Resolves $url (absolute-from-repo-root with or without a leading slash,
  *  e.g. "media/music/bg-music00.mp3" or "/media/music/bg-music00.mp3") and
  *  confirms it's a real, existing file strictly INSIDE $mediaRoot --
@@ -125,14 +139,40 @@ function bump_admin_unique_id(string $base, string $bumpsDir): string
  *  segment is always required, matching the stored/displayed form) --
  *  parameterized, like every other admin root in this repo, so tests can
  *  point it at a throwaway tree instead of the real repo's media/. */
-function bump_admin_valid_media_url(mixed $url, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): bool
-{
+function bump_admin_valid_media_url(
+    mixed $url,
+    string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT,
+    ?array $allowedSubdirs = null,
+    ?string $tenantPublicId = null,
+): bool {
     if (!is_string($url) || $url === '' || strlen($url) > 300 || str_contains($url, "\0")) {
         return false;
     }
     $rel = ltrim($url, '/');
     if (!str_starts_with($rel, 'media/')) {
         return false;
+    }
+    if ($allowedSubdirs !== null) {
+        $parts = explode('/', $rel);
+        $subdir = $parts[1] ?? '';
+        if (!in_array($subdir, $allowedSubdirs, true)) {
+            return false;
+        }
+        $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
+        $allowedExts = BUMP_ADMIN_SUBDIR_EXTS[$subdir] ?? [];
+        if ($allowedExts !== [] && !in_array($ext, $allowedExts, true)) {
+            return false;
+        }
+        if ($tenantPublicId !== null && $subdir === 'announcements') {
+            $prefix = "media/announcements/t/$tenantPublicId/";
+            if (!str_starts_with($rel, $prefix)) {
+                return false;
+            }
+        }
+    } elseif ($tenantPublicId !== null && str_starts_with($rel, 'media/announcements/')) {
+        if (!str_starts_with($rel, "media/announcements/t/$tenantPublicId/")) {
+            return false;
+        }
     }
     $real = realpath(dirname($mediaRoot) . '/' . $rel);
     $mediaReal = realpath($mediaRoot);
@@ -144,7 +184,7 @@ function bump_admin_valid_media_url(mixed $url, string $mediaRoot = BUMP_ADMIN_M
 
 // ---------- normalization (validate + strip to exactly what's stored) ----------
 
-function bump_admin_normalize_background(mixed $bg, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): array
+function bump_admin_normalize_background(mixed $bg, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?string $tenantPublicId = null): array
 {
     if (!is_array($bg)) {
         throw new BumpAdminValidationError('background must be an object.');
@@ -155,18 +195,19 @@ function bump_admin_normalize_background(mixed $bg, string $mediaRoot = BUMP_ADM
     }
     if ($type === 'color') {
         $color = $bg['color'] ?? null;
-        if (!is_string($color) || $color === '' || strlen($color) > 40) {
-            throw new BumpAdminValidationError('background.color must be a non-empty string of at most 40 characters.');
+        if (!bump_admin_valid_color($color)) {
+            throw new BumpAdminValidationError('background.color must be a hex color like #102030.');
         }
         return ['type' => 'color', 'color' => $color];
     }
-    if (!bump_admin_valid_media_url($bg['url'] ?? null, $mediaRoot)) {
-        throw new BumpAdminValidationError('background.url must point at an existing file under media/.');
+    $subdirs = $type === 'video' ? ['video'] : ['images'];
+    if (!bump_admin_valid_media_url($bg['url'] ?? null, $mediaRoot, $subdirs, $tenantPublicId)) {
+        throw new BumpAdminValidationError('background.url must point at an existing file under media/' . $subdirs[0] . '/.');
     }
     return ['type' => $type, 'url' => ltrim((string) $bg['url'], '/')];
 }
 
-function bump_admin_normalize_audio_layers(mixed $layers, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): array
+function bump_admin_normalize_audio_layers(mixed $layers, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?string $tenantPublicId = null): array
 {
     if ($layers === null) {
         return [];
@@ -186,12 +227,12 @@ function bump_admin_normalize_audio_layers(mixed $layers, string $mediaRoot = BU
         if (!in_array($source, BUMP_ADMIN_AUDIO_SOURCES, true)) {
             throw new BumpAdminValidationError('audio[].source must be one of: ' . implode(', ', BUMP_ADMIN_AUDIO_SOURCES));
         }
-        if (!bump_admin_valid_media_url($layer['url'] ?? null, $mediaRoot)) {
-            throw new BumpAdminValidationError('audio[].url must point at an existing file under media/.');
-        }
         $volume = $layer['volume'] ?? 0.6;
         if (!is_numeric($volume) || $volume < 0 || $volume > 1) {
             throw new BumpAdminValidationError('audio[].volume must be a number between 0 and 1.');
+        }
+        if (!bump_admin_valid_media_url($layer['url'] ?? null, $mediaRoot, ['music', 'ambience', 'announcements'], $tenantPublicId)) {
+            throw new BumpAdminValidationError('audio[].url must point at an existing file under media/.');
         }
         $out[] = ['source' => $source, 'url' => ltrim((string) $layer['url'], '/'), 'volume' => (float) $volume];
     }
@@ -233,7 +274,7 @@ function bump_admin_normalize_time(mixed $value, string $field, ?float $duration
     return round((float) $value, 3);
 }
 
-function bump_admin_normalize_announcement(mixed $ann, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?float $duration = null): ?array
+function bump_admin_normalize_announcement(mixed $ann, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?float $duration = null, ?string $tenantPublicId = null): ?array
 {
     if ($ann === null) {
         return null;
@@ -241,8 +282,8 @@ function bump_admin_normalize_announcement(mixed $ann, string $mediaRoot = BUMP_
     if (!is_array($ann)) {
         throw new BumpAdminValidationError('announcement must be an object or null.');
     }
-    if (!bump_admin_valid_media_url($ann['url'] ?? null, $mediaRoot)) {
-        throw new BumpAdminValidationError('announcement.url must point at an existing file under media/.');
+    if (!bump_admin_valid_media_url($ann['url'] ?? null, $mediaRoot, ['announcements'], $tenantPublicId)) {
+        throw new BumpAdminValidationError('announcement.url must point at an existing file under media/announcements/.');
     }
     $out = ['url' => ltrim((string) $ann['url'], '/')];
     if (isset($ann['channelId'])) {
@@ -314,8 +355,8 @@ function bump_admin_normalize_style(mixed $style): array
     foreach (BUMP_ADMIN_STYLE_KEYS as $key) {
         if (isset($style[$key])) {
             $v = $style[$key];
-            if (!is_string($v) || $v === '' || strlen($v) > 40) {
-                throw new BumpAdminValidationError("style.$key must be a non-empty string of at most 40 characters.");
+            if (!bump_admin_valid_color($v)) {
+                throw new BumpAdminValidationError("style.$key must be a hex color like #4dd8e6.");
             }
             $out[$key] = $v;
         }
@@ -336,7 +377,7 @@ function bump_admin_normalize_description(mixed $d): string
 
 /** @return array<string,mixed> every field EXCEPT id/schema_version/timestamps
  *  (`duration` is present only when the bump has one -- see bump_admin_schema_version()) */
-function bump_admin_normalize(array $body, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): array
+function bump_admin_normalize(array $body, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?string $tenantPublicId = null): array
 {
     $name = $body['name'] ?? null;
     if (!is_string($name) || trim($name) === '' || strlen($name) > 120) {
@@ -351,9 +392,9 @@ function bump_admin_normalize(array $body, string $mediaRoot = BUMP_ADMIN_MEDIA_
         $out['duration'] = $duration;
     }
     return $out + [
-        'background' => bump_admin_normalize_background($body['background'] ?? null, $mediaRoot),
-        'audio' => bump_admin_normalize_audio_layers($body['audio'] ?? [], $mediaRoot),
-        'announcement' => bump_admin_normalize_announcement($body['announcement'] ?? null, $mediaRoot, $duration),
+        'background' => bump_admin_normalize_background($body['background'] ?? null, $mediaRoot, $tenantPublicId),
+        'audio' => bump_admin_normalize_audio_layers($body['audio'] ?? [], $mediaRoot, $tenantPublicId),
+        'announcement' => bump_admin_normalize_announcement($body['announcement'] ?? null, $mediaRoot, $duration, $tenantPublicId),
         'upcoming' => bump_admin_normalize_upcoming($body['upcoming'] ?? null, $duration),
         'style' => bump_admin_normalize_style($body['style'] ?? null),
     ];
@@ -395,12 +436,12 @@ function bump_admin_list(string $bumpsDir = BUMP_ADMIN_ROOT): array
 }
 
 /** @return array{bump: array<string,mixed>} */
-function bump_admin_create(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): array
+function bump_admin_create(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?string $tenantPublicId = null): array
 {
     if (!is_dir($bumpsDir) && !mkdir($bumpsDir, 0775, true) && !is_dir($bumpsDir)) {
         throw new RuntimeException("Failed to create directory: $bumpsDir");
     }
-    $normalized = bump_admin_normalize($body, $mediaRoot);
+    $normalized = bump_admin_normalize($body, $mediaRoot, $tenantPublicId);
     $normalized['style'] = $normalized['style'] ?: new stdClass(); // an empty PHP array json_encode()s as [] -- force {} so the schema (bumps/README.md) is never ambiguous about style's shape
     $id = bump_admin_unique_id(bump_admin_slugify($normalized['name']), $bumpsDir);
     $now = gmdate('c');
@@ -410,7 +451,7 @@ function bump_admin_create(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, stri
 }
 
 /** @return array{bump: array<string,mixed>} */
-function bump_admin_update(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT): array
+function bump_admin_update(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, string $mediaRoot = BUMP_ADMIN_MEDIA_ROOT, ?string $tenantPublicId = null): array
 {
     $id = $body['id'] ?? null;
     if (!bump_admin_valid_id($id) || !is_file("$bumpsDir/$id.json")) {
@@ -418,7 +459,7 @@ function bump_admin_update(array $body, string $bumpsDir = BUMP_ADMIN_ROOT, stri
     }
     $existing = json_decode((string) file_get_contents("$bumpsDir/$id.json"), true);
     $createdAt = is_array($existing) && is_string($existing['createdAt'] ?? null) ? $existing['createdAt'] : gmdate('c');
-    $normalized = bump_admin_normalize($body, $mediaRoot);
+    $normalized = bump_admin_normalize($body, $mediaRoot, $tenantPublicId);
     $normalized['style'] = $normalized['style'] ?: new stdClass();
     $doc = ['schema_version' => bump_admin_schema_version($normalized), 'id' => $id] + $normalized + ['createdAt' => $createdAt, 'updatedAt' => gmdate('c')];
     admin_atomic_write_json("$bumpsDir/$id.json", $doc);
@@ -556,7 +597,7 @@ function bump_admin_save_schedule(array $body, string $channelsDir = ADMIN_CHANN
 }
 
 /** @return list<array{id:string, name:string, enabled:bool, rules:list<array>, logo:?string, accent:?string}> every channel, whether or not it has a bump-schedule.json yet */
-function bump_admin_list_schedules(string $channelsDir = ADMIN_CHANNELS_DIR): array
+function bump_admin_list_schedules(string $channelsDir = ADMIN_CHANNELS_DIR, string $logoPrefix = 'channels'): array
 {
     $out = [];
     foreach (admin_list_channel_dirs($channelsDir) as $id => $dir) {
@@ -572,8 +613,8 @@ function bump_admin_list_schedules(string $channelsDir = ADMIN_CHANNELS_DIR): ar
             'rules' => is_array($doc) && is_array($doc['rules'] ?? null) ? $doc['rules'] : [],
             // Display-only hints for the Schedule workspace's channel list
             // (additive; never part of bump-schedule.json).
-            'logo' => $logo !== null && $logo !== '' && is_file("$dir/$logo") ? "channels/$id/$logo" : null,
-            'accent' => $accent !== null && preg_match('/^#[0-9a-fA-F]{3,8}$/', $accent) ? $accent : null,
+            'logo' => $logo !== null && $logo !== '' && is_file("$dir/$logo") ? rtrim($logoPrefix, '/') . "/$id/$logo" : null,
+            'accent' => $accent !== null && bump_admin_valid_color($accent) ? $accent : null,
         ];
     }
     return $out;
@@ -590,6 +631,8 @@ if (admin_is_entry_script(__FILE__)) {
     ]);
 
     try {
+        $org = $ctx['org'];
+        $tenantPublicId = $org['public_id'] ?? null;
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
@@ -599,7 +642,8 @@ if (admin_is_entry_script(__FILE__)) {
                 admin_json_response(200, ['ok' => true] + bump_admin_list_media(ADMIN_ROOT, $ctx['channels']));
             }
             if ($action === 'schedules') {
-                admin_json_response(200, ['ok' => true, 'channels' => bump_admin_list_schedules($ctx['channels'])]);
+                $logoPrefix = $tenantPublicId !== null ? "view.php/o-$tenantPublicId/channels" : 'channels';
+                admin_json_response(200, ['ok' => true, 'channels' => bump_admin_list_schedules($ctx['channels'], $logoPrefix)]);
             }
             admin_json_response(400, ['ok' => false, 'error' => 'Unknown GET action.']);
         }
@@ -607,13 +651,29 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
-            $result = match ($action) {
-                'create' => bump_admin_create($body, $ctx['bumps']),
-                'update' => bump_admin_update($body, $ctx['bumps']),
-                'delete' => bump_admin_delete($body, $ctx['bumps']),
-                'save_schedule' => bump_admin_save_schedule($body, $ctx['channels'], $ctx['bumps']),
-                default => throw new BumpAdminValidationError('Unknown action.'),
-            };
+            if ($org === null) {
+                $result = match ($action) {
+                    'create' => bump_admin_create($body, $ctx['bumps']),
+                    'update' => bump_admin_update($body, $ctx['bumps']),
+                    'delete' => bump_admin_delete($body, $ctx['bumps']),
+                    'save_schedule' => bump_admin_save_schedule($body, $ctx['channels'], $ctx['bumps']),
+                    default => throw new BumpAdminValidationError('Unknown action.'),
+                };
+                admin_json_response(200, ['ok' => true] + $result);
+            }
+            $user = $ctx['user'];
+            $result = Orgs::withLock($org['public_id'], static function () use ($action, $body, $ctx, $org, $user, $tenantPublicId): array {
+                $res = match ($action) {
+                    'create' => bump_admin_create($body, $ctx['bumps'], BUMP_ADMIN_MEDIA_ROOT, $tenantPublicId),
+                    'update' => bump_admin_update($body, $ctx['bumps'], BUMP_ADMIN_MEDIA_ROOT, $tenantPublicId),
+                    'delete' => bump_admin_delete($body, $ctx['bumps']),
+                    'save_schedule' => bump_admin_save_schedule($body, $ctx['channels'], $ctx['bumps']),
+                    default => throw new BumpAdminValidationError('Unknown action.'),
+                };
+                $target = (string) ($body['id'] ?? $body['channel_id'] ?? ($res['bump']['id'] ?? ''));
+                Audit::log("bump.$action", (int) $user['id'], (int) $org['id'], $target);
+                return $res;
+            });
             admin_json_response(200, ['ok' => true] + $result);
         }
 

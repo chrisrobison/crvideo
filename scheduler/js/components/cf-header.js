@@ -1,4 +1,5 @@
 import { store } from "../store.js";
+import { STUDIO_ORG } from "../admin-api.js";
 import { baseComponentCSS, escapeHtml, dateLabel, dateLabelFull, secToClock, toast } from "../utils.js";
 import * as drive from "../drive.js";
 import { viewState } from "../view.js";
@@ -74,8 +75,9 @@ class CfHeader extends HTMLElement {
     // screens carry their own. (.hidden is baseComponentCSS's
     // `display:none!important` utility class, so it reliably beats each
     // element's own `display:flex` rule regardless of CSS source order.)
-    const legacy = view === "legacy-schedule";
+    const legacy = view === "legacy-schedule" && !STUDIO_ORG;
     this.shadowRoot.querySelector(".legacy-bar")?.classList.toggle("hidden", !legacy);
+    this.shadowRoot.querySelector(".settings-menu")?.classList.toggle("hidden", !!STUDIO_ORG);
   }
 
   _renderLiveBody() {
@@ -310,7 +312,7 @@ class CfHeader extends HTMLElement {
               CURTV Admin
             </div>
             <nav>
-              ${navItems.map(([v, label, ic]) => `<a data-view="${v}" class="${v === "schedule" ? "active" : ""}">${icon(ic, 19)}${label}</a>`).join("")}
+              ${navItems.map(([v, label, ic]) => `<a data-view="${v}" class="${v === viewState.current ? "active" : ""}">${icon(ic, 19)}${label}</a>`).join("")}
             </nav>
             <div class="spacer"></div>
             <div class="network"><span class="dot"></span>CURTV Network</div>

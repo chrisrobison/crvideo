@@ -211,7 +211,7 @@ class CfTimeline extends HTMLElement {
     }, { passive: false });
   }
 
-  _laneEl(trackId) { return this.shadowRoot.querySelector(`.lane[data-track-id="${trackId}"]`); }
+  _laneEl(trackId) { return this.shadowRoot.querySelector(`.lane[data-track-id="${CSS.escape(String(trackId))}"]`); }
 
   _renderTracks() {
     const root = this.shadowRoot;
@@ -220,7 +220,7 @@ class CfTimeline extends HTMLElement {
     tracksEl.innerHTML = schedule.tracks.map((track) => `
       <div class="track">
         <div class="track-label">${escapeHtml(track.label)}<span class="sub">${escapeHtml(track.sublabel)}</span></div>
-        <div class="lane" data-track-id="${track.id}"></div>
+        <div class="lane" data-track-id="${escapeHtml(track.id)}"></div>
       </div>
     `).join("");
 

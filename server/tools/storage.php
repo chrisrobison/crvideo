@@ -6,7 +6,8 @@
 declare(strict_types=1);
 
 if (PHP_SAPI !== 'cli') {
-    exit(1);
+    http_response_code(404);
+    exit;
 }
 require __DIR__ . '/../app/bootstrap.php';
 

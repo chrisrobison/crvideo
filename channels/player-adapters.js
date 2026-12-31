@@ -56,14 +56,18 @@ export class ContinuityRenderer {
       if (value) this.card.style.setProperty(cssVar, value);
       else this.card.style.removeProperty(cssVar);
     }
-    this.card.channel = channel;
-    this.card.clockNow = clockNow;
-    this.card.template = template;
-    this.card.theme = bumperTheme;
-    this.card.program = program;
-    this.card.setCardSpan(cardSpan.startsAt, cardSpan.endsAt);
-    this.card.audioUrl = audioUrl;
-    this.card.toggleAttribute("overlay", overlay);
+    if (typeof this.card.configure === "function") {
+      this.card.configure({ channel, program, clockNow, cardSpan, template, theme: bumperTheme, audioUrl, overlay });
+    } else {
+      this.card.channel = channel;
+      this.card.clockNow = clockNow;
+      this.card.template = template;
+      this.card.theme = bumperTheme;
+      this.card.program = program;
+      this.card.setCardSpan(cardSpan.startsAt, cardSpan.endsAt);
+      this.card.audioUrl = audioUrl;
+      this.card.toggleAttribute("overlay", overlay);
+    }
     this.container.hidden = false;
   }
 
@@ -75,7 +79,10 @@ export class ContinuityRenderer {
 
   hide() {
     this.container.hidden = true;
-    if (this.card) this.card.audioUrl = null; // stop narration immediately -- never let it keep playing over the next program
+    if (this.card) {
+      this.card.audioUrl = null; // stop narration immediately -- never let it keep playing over the next program
+      this.card.pause?.();
+    }
   }
 
   destroy() {
@@ -261,19 +268,25 @@ export class Html5PlayerAdapter extends PlayerAdapter {
     video.disablePictureInPicture = true;
 
     this._onLoadedMetadata = null; // set per-load, for the initial seek-to-offset
-    video.addEventListener("playing", () => this._setState("playing"));
-    video.addEventListener("waiting", () => this._setState("buffering"));
-    video.addEventListener("ended", () => this._setState("ended"));
-    video.addEventListener("error", () => {
+    this._onPlaying = () => this._setState("playing");
+    this._onWaiting = () => this._setState("buffering");
+    this._onEnded = () => this._setState("ended");
+    this._onError = () => {
+      if (this._suspended || this.state === "idle") return;
       this._setState("error");
       this.onError({ fatal: false, message: "HTML5 media error" });
-    });
+    };
     // A broadcast never stays paused: whatever paused it (a media key, the
     // OS), pick right back up, unless we're mid-error/idle.
     // pause() below is deliberate (switching away) and sets `_suspended`, which this respects.
-    video.addEventListener("pause", () => {
+    this._onPause = () => {
       if (!this._suspended && this.state !== "idle" && this.state !== "error" && !video.ended) this.play();
-    });
+    };
+    video.addEventListener("playing", this._onPlaying);
+    video.addEventListener("waiting", this._onWaiting);
+    video.addEventListener("ended", this._onEnded);
+    video.addEventListener("error", this._onError);
+    video.addEventListener("pause", this._onPause);
   }
 
   _setState(state) {
@@ -285,11 +298,20 @@ export class Html5PlayerAdapter extends PlayerAdapter {
   load(url, offsetSeconds = 0) {
     this._suspended = false;
     this._setState("loading");
-    if (this._onLoadedMetadata) this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
-    this._onLoadedMetadata = () => this.seek(offsetSeconds);
-    this.video.addEventListener("loadedmetadata", this._onLoadedMetadata, { once: true });
+    if (this._onLoadedMetadata) {
+      this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
+      this._onLoadedMetadata = null;
+    }
+    if (offsetSeconds > 0) {
+      this._onLoadedMetadata = () => {
+        this._onLoadedMetadata = null;
+        if (!this._suspended && Number.isFinite(this.video.duration)) this.seek(offsetSeconds);
+      };
+      this.video.addEventListener("loadedmetadata", this._onLoadedMetadata, { once: true });
+    }
     this._detach?.();
     this._detach = attachMedia(this.video, url, (message) => {
+      if (this._suspended || this.state === "idle") return;
       this._setState("error");
       this.onError({ fatal: false, message });
     });
@@ -307,11 +329,15 @@ export class Html5PlayerAdapter extends PlayerAdapter {
    *  pause, which the "never stays paused" listener undoes. */
   pause() {
     this._suspended = true;
+    if (this._onLoadedMetadata) {
+      this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
+      this._onLoadedMetadata = null;
+    }
     this.video.pause();
   }
 
   seek(seconds) {
-    if (this.video.readyState < 1 || this.video.seeking) return;
+    if (this.video.readyState < 1 || this.video.seeking || !Number.isFinite(this.video.duration)) return;
     this.video.currentTime = Math.max(0, seconds);
   }
 
@@ -334,9 +360,18 @@ export class Html5PlayerAdapter extends PlayerAdapter {
 
   destroy() {
     this._suspended = true;
-    if (this._onLoadedMetadata) this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
+    if (this._onLoadedMetadata) {
+      this.video.removeEventListener("loadedmetadata", this._onLoadedMetadata);
+      this._onLoadedMetadata = null;
+    }
+    this.video.removeEventListener("playing", this._onPlaying);
+    this.video.removeEventListener("waiting", this._onWaiting);
+    this.video.removeEventListener("ended", this._onEnded);
+    this.video.removeEventListener("error", this._onError);
+    this.video.removeEventListener("pause", this._onPause);
     this.video.pause();
     this._detach?.();
+    this._detach = null;
     this.video.removeAttribute("src");
     this.video.load();
   }
@@ -364,7 +399,11 @@ function loadYouTubeIframeApi() {
     const script = document.createElement("script");
     script.src = "https://www.youtube.com/iframe_api"; // YouTube's own CDN -- no third-party mirror
     script.async = true;
-    script.onerror = () => reject(new Error("Failed to load the YouTube IFrame API script."));
+    script.onerror = () => {
+      iframeApiPromise = null;
+      script.remove();
+      reject(new Error("Failed to load the YouTube IFrame API script."));
+    };
     document.head.appendChild(script);
   });
   return iframeApiPromise;
@@ -400,6 +439,8 @@ export class YouTubePlayerAdapter extends PlayerAdapter {
     this._blockTimer = 0;
     this._playerPromise = null;
     this._suspended = false;
+    this._loadGen = 0;
+    this._destroyed = false;
   }
 
   _setState(state) {
@@ -415,7 +456,12 @@ export class YouTubePlayerAdapter extends PlayerAdapter {
     mount.style.width = "100%";
     mount.style.height = "100%";
     this.container.appendChild(mount);
-    this._playerPromise = loadYouTubeIframeApi().then((YT) => new Promise((resolve) => {
+    this._playerPromise = loadYouTubeIframeApi().then((YT) => new Promise((resolve, reject) => {
+      if (this._destroyed) {
+        mount.remove();
+        reject(new Error("YouTube player destroyed."));
+        return;
+      }
       this.player = new YT.Player(mount, {
         height: "100%",
         width: "100%",
@@ -434,22 +480,28 @@ export class YouTubePlayerAdapter extends PlayerAdapter {
           onError: (e) => this._handleError(e),
         },
       });
-    }));
+    })).catch((err) => {
+      mount.remove();
+      this._playerPromise = null;
+      throw err;
+    });
     return this._playerPromise;
   }
 
   _handleStateChange(e, YT) {
+    if (this._destroyed) return;
     clearTimeout(this._blockTimer);
     if (e.data === YT.PlayerState.PLAYING) this._setState("playing");
     else if (e.data === YT.PlayerState.BUFFERING) this._setState("buffering");
     else if (e.data === YT.PlayerState.ENDED) this._setState("ended");
     else if (e.data === YT.PlayerState.PAUSED) {
       // Same "a broadcast never stays paused" rule as Html5PlayerAdapter.
-      if (!this._suspended && this.state !== "idle" && this.state !== "error") this.play();
+      if (!this._suspended && this.state !== "idle" && this.state !== "error" && this.state !== "blocked") this.play();
     }
   }
 
   _handleError(e) {
+    if (this._destroyed) return;
     const fatal = YT_FATAL_ERROR_CODES.has(e.data);
     this._setState("error");
     this.onError({
@@ -461,13 +513,24 @@ export class YouTubePlayerAdapter extends PlayerAdapter {
   }
 
   async load(videoId, offsetSeconds = 0) {
+    const gen = ++this._loadGen;
+    this._destroyed = false;
     this._suspended = false;
     this._setState("loading");
-    const player = await this._ensurePlayer();
-    // pause() arrived while the API/player was still loading: don't start a video nobody is watching.
-    if (this._suspended) return;
+    let player;
+    try {
+      player = await this._ensurePlayer();
+    } catch (err) {
+      if (gen === this._loadGen && !this._destroyed && !this._suspended) {
+        this._setState("error");
+        this.onError({ fatal: false, message: err?.message || "Failed to initialize the YouTube player." });
+      }
+      return;
+    }
+    // pause()/destroy()/newer load() arrived while the API/player was still loading: don't start a video nobody is watching.
+    if (gen !== this._loadGen || this._destroyed || this._suspended) return;
     player.loadVideoById({ videoId, startSeconds: Math.max(0, offsetSeconds) });
-    if (this.muted) player.mute(); else { player.unMute(); player.setVolume(100); }
+    if (this.muted) player.mute?.(); else { player.unMute?.(); player.setVolume?.(100); }
 
     // The IFrame API doesn't reject refused autoplay like <video>.play().
     // If playback hasn't reached PLAYING/BUFFERING shortly after being
@@ -507,15 +570,17 @@ export class YouTubePlayerAdapter extends PlayerAdapter {
   setMuted(muted) {
     this.muted = muted;
     if (!this.player) return;
-    if (muted) this.player.mute(); else { this.player.unMute(); this.player.setVolume(100); }
+    if (muted) this.player.mute?.(); else { this.player.unMute?.(); this.player.setVolume?.(100); }
   }
 
   isMuted() {
-    return this.player ? this.player.isMuted() : this.muted;
+    return typeof this.player?.isMuted === "function" ? this.player.isMuted() : this.muted;
   }
 
   destroy() {
+    this._destroyed = true;
     this._suspended = true;
+    this._loadGen++;
     clearTimeout(this._blockTimer);
     this.player?.destroy?.();
     this.player = null;

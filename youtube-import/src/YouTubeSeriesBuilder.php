@@ -42,6 +42,8 @@ declare(strict_types=1);
 // marked source.availability = "unavailable" in place; it is never
 // removed from the episodes array.
 
+require_once dirname(__DIR__, 2) . '/server/lib/SeriesMerger.php';
+
 final class YouTubeSeriesBuilder
 {
     /**
@@ -67,43 +69,19 @@ final class YouTubeSeriesBuilder
     ): array {
         $summary = ['added' => [], 'updated' => [], 'unavailable' => [], 'unchanged' => [], 'warnings' => []];
 
-        $series = $existingSeries ?? $seriesDefaults;
-        if (!isset($series['episodes']) || !is_array($series['episodes'])) {
-            $series['episodes'] = [];
-        }
+        $series = SeriesMerger::initialize($existingSeries, $seriesDefaults, ['provider', 'channel_id', 'channel_url', 'playlist_id']);
 
-        // Fill-in-if-null for show-level fields -- never overwrite something already set.
-        foreach (['title', 'description', 'thumbnail_url', 'logo_url', 'creator', 'year'] as $field) {
-            if (($series[$field] ?? null) === null && ($seriesDefaults[$field] ?? null) !== null) {
-                $series[$field] = $seriesDefaults[$field];
-            }
-        }
-        $series['source'] = (is_array($series['source'] ?? null)) ? $series['source'] : [];
-        foreach (['provider', 'channel_id', 'channel_url', 'playlist_id'] as $field) {
-            if (($series['source'][$field] ?? null) === null && ($seriesDefaults['source'][$field] ?? null) !== null) {
-                $series['source'][$field] = $seriesDefaults['source'][$field];
-            }
-        }
+        $existingByVideoId = SeriesMerger::indexEpisodes(
+            $series['episodes'],
+            static function (array $ep): ?string {
+                $vid = $ep['source']['video_id'] ?? null;
+                return is_string($vid) && $vid !== '' ? $vid : null;
+            },
+            $summary['warnings'],
+            'video id',
+        );
 
-        $existingByVideoId = [];
-        foreach ($series['episodes'] as $i => $ep) {
-            $vid = $ep['source']['video_id'] ?? null;
-            if (!is_string($vid) || $vid === '') {
-                continue;
-            }
-            if (isset($existingByVideoId[$vid])) {
-                $summary['warnings'][] = "series.json already contained more than one episode for video id \"$vid\"; only the first is updated.";
-                continue;
-            }
-            $existingByVideoId[$vid] = $i;
-        }
-
-        $maxEpisodeNumber = 0;
-        foreach ($series['episodes'] as $ep) {
-            if (is_int($ep['episode_number'] ?? null)) {
-                $maxEpisodeNumber = max($maxEpisodeNumber, $ep['episode_number']);
-            }
-        }
+        $maxEpisodeNumber = SeriesMerger::maxEpisodeNumber($series['episodes']);
 
         // ---- pass 1: refresh YouTube-sourced fields on episodes we already know ----
         foreach ($videosById as $vid => $raw) {
@@ -183,14 +161,7 @@ final class YouTubeSeriesBuilder
             $summary['added'][] = $id;
         }
 
-        // The phase-1 placeholder files carry a "_note" explaining they have
-        // no real episodes yet; once a real import actually adds one, that
-        // note no longer describes the file, so drop it. Only ever removes
-        // our own placeholder text, never an editor's unrelated "_note".
-        if (!empty($series['episodes']) && is_string($series['_note'] ?? null)
-            && str_contains($series['_note'], 'STRUCTURAL PLACEHOLDER')) {
-            unset($series['_note']);
-        }
+        SeriesMerger::stripPlaceholderNote($series);
 
         return ['series' => $series, 'summary' => $summary];
     }

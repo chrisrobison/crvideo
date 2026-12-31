@@ -2,7 +2,12 @@
 <IfModule mod_rewrite.c>
   RewriteEngine On
   RewriteRule (^|/)\.(?!well-known) - [R=404,L]
-  RewriteRule ^server/(app|config|db|tools|tests)(/|$) - [R=404,L]
+  RewriteRule ^server/(app|config|db|lib|tools|tests)(/|$) - [R=404,L]
+  RewriteRule ^(ia-import|youtube-import)(/|$) - [R=404,L]
+  RewriteRule ^channels/(publish|announcer)(/|$) - [R=404,L]
+  RewriteRule ^channels/(publish|announce|announce-worker|announce-gc)\.php$ - [R=404,L,NC]
+  RewriteRule ^channels/(filler/build-quotes|ustv/build-schedule)\.php$ - [R=404,L,NC]
+  RewriteRule ^server/download-cache\.php$ - [R=404,L,NC]
   RewriteRule (^|/)tests/ - [R=404,L]
   RewriteRule \.(log|lock|sql|sh)$ - [R=404,L,NC]
   RewriteRule \.local\.php$ - [R=404,L,NC]

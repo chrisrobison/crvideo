@@ -4,6 +4,7 @@
 
 import * as M from "./explorer-model.js";
 import { mediaUrl } from "./explorer-api.js";
+import { safeCssColor } from "../ui-kit.js";
 import { esc, pill, kv, section, emptyNote, btn, icons, fmtDateTime, fmtDuration, fmtBytes, notRecorded, titleCase } from "./explorer-ui.js";
 import { ruleText } from "./explorer-channel.js";
 import { effectiveDuration, bumpDuration } from "../../../../channels/bump-player.js";
@@ -42,7 +43,7 @@ export function renderBump(store, id) {
   const ann = bump.announcement?.url ? announcementByUrl(store, bump.announcement.url) : null;
   const duration = bumpDuration(bump);
   const previewCh = previewChannelFor(store, id);
-  const accent = bump.style?.accent || "var(--accent)";
+  const accent = safeCssColor(bump.style?.accent, "var(--accent)");
 
   const stage = `
     <div class="stage" data-persist="bump:${esc(id)}" style="--stage-accent:${esc(accent)}">
@@ -57,7 +58,7 @@ export function renderBump(store, id) {
       ${kv(titleCase(a.source || "audio") + " layer", `${mediaLink(a.url)} <span class="faint">vol ${Math.round((a.volume ?? 1) * 100)}%</span> ${assetBtn(`media:${M.normalizeMediaPath(a.url)}`, "inspect")}`)}`).join("");
   const bg = bump.background
     ? bump.background.url ? kv("Background", `${esc(titleCase(bump.background.type))} · ${mediaLink(bump.background.url)} ${assetBtn(`media:${M.normalizeMediaPath(bump.background.url)}`, "inspect")}`)
-      : kv("Background", `${esc(titleCase(bump.background.type))}${bump.background.color ? ` · <i class="sw" style="background:${esc(bump.background.color)}"></i>${esc(bump.background.color)}` : ""}`)
+      : kv("Background", `${esc(titleCase(bump.background.type))}${bump.background.color ? ` · <i class="sw" style="background:${esc(safeCssColor(bump.background.color, "#14213d"))}"></i>${esc(bump.background.color)}` : ""}`)
     : kv("Background", notRecorded);
 
   const details = section("Composition", `

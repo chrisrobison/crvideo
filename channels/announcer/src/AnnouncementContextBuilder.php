@@ -106,9 +106,10 @@ final class AnnouncementContextBuilder
                 $nextVideoIndex = self::findNextVideoIndex($items, $i + 1);
                 $nextVideoItem = $nextVideoIndex !== null ? $items[$nextVideoIndex] : null;
 
-                $incoming = isset($it['program_id']) && is_string($it['program_id'])
-                    ? ($programsByOccurrence[$it['program_id']] ?? null)
-                    : ($nextVideoItem !== null ? self::occurrenceFor($nextVideoItem, $programsByOccurrence) : null);
+                $incoming = $nextVideoItem !== null
+                    ? (self::occurrenceFor($nextVideoItem, $programsByOccurrence)
+                        ?? (isset($it['program_id']) && is_string($it['program_id']) ? ($programsByOccurrence[$it['program_id']] ?? null) : null))
+                    : (isset($it['program_id']) && is_string($it['program_id']) ? ($programsByOccurrence[$it['program_id']] ?? null) : null);
 
                 $context = self::buildComingUpNextContext(
                     $channelId, $meta, $config, $it, $outgoing, $incoming, $nextVideoItem,
@@ -162,7 +163,7 @@ final class AnnouncementContextBuilder
         }
         $best = null;
         foreach ($programsByOccurrence as $p) {
-            if (!is_int($p['start'] ?? null) || $p['start'] <= $incoming['end']) {
+            if (!is_int($p['start'] ?? null) || $p['start'] < $incoming['end']) {
                 continue;
             }
             if ($best === null || $p['start'] < $best['start']) {
@@ -278,6 +279,7 @@ final class AnnouncementContextBuilder
             // Occurrence identity (never title-based -- see class header).
             'fromProgramId' => $outgoing['occurrence_id'] ?? null,
             'toProgramId' => $incoming['occurrence_id'] ?? null,
+            'cardProgramId' => $continuityItem['program_id'] ?? null,
             'toEpisodeId' => $nextVideoItem['id'] ?? null,
             'currentBlock' => $outgoing !== null ? [
                 'title' => $outgoing['title'] ?? null,

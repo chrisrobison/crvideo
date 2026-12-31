@@ -166,6 +166,7 @@ export class FillerRenderer {
     this.clockNow = () => Date.now() / 1000;
     this.muted = true;
     this.timer = 0;
+    this._lineTimer = 0;
     this.sceneKey = null;
     this.lineKey = null;
     this.visible = false;
@@ -234,17 +235,21 @@ export class FillerRenderer {
   }
 
   _showLine(entry) {
+    clearTimeout(this._lineTimer);
+    this._lineTimer = 0;
     const el = this.line;
     el.classList.add("off");
     if (!entry) return;
     // Let the old line fade out before swapping the text under it.
-    setTimeout(() => {
+    const delay = this.lineShown ? 700 : 0;
+    this._lineTimer = setTimeout(() => {
+      this._lineTimer = 0;
       if (!this.visible) return;
       el.querySelector(".kind").textContent = KIND_LABEL[entry.kind] || "";
       el.querySelector(".text").textContent = entry.text;
       el.querySelector(".author").textContent = entry.author ? `— ${entry.author}` : "";
       el.classList.remove("off");
-    }, this.lineShown ? 700 : 0);
+    }, delay);
     this.lineShown = true;
   }
 
@@ -259,6 +264,8 @@ export class FillerRenderer {
     this.lineShown = false;
     clearInterval(this.timer);
     this.timer = 0;
+    clearTimeout(this._lineTimer);
+    this._lineTimer = 0;
     this.container.hidden = true;
     this.bump?.stop();
     this.line?.classList.add("off");

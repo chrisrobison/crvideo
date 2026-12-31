@@ -1,6 +1,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 // Rebuilds channels/filler/quotes.json, the deck of one-liners the player
 // shows over filler video (see channels/filler.js), from two plain-text
 // sources on cdr2.com:
@@ -105,5 +110,6 @@ $doc = [
     'quotes' => $out['quote'],
     'imponderables' => $out['imponderable'],
 ];
-file_put_contents(__DIR__ . '/quotes.json', json_encode($doc, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n");
+require_once __DIR__ . '/../../server/lib/JsonFile.php';
+JsonFile::writeAtomic(__DIR__ . '/quotes.json', $doc);
 printf("quotes: %d, imponderables: %d\n", count($out['quote']), count($out['imponderable']));

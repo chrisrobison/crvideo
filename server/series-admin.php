@@ -179,7 +179,7 @@ function series_admin_build_refresh_argv(string $seriesId, string $path, bool $d
 }
 
 /** @return array{exitCode:int, stdout:string, stderr:string, dry_run:bool} */
-function series_admin_refresh(array $body, string $seriesDir = ADMIN_SERIES_DIR): array
+function series_admin_refresh(array $body, string $seriesDir = ADMIN_SERIES_DIR, ?int $maxVideos = null): array
 {
     $seriesId = $body['series_id'] ?? null;
     $path = admin_existing_series_path($seriesId, $seriesDir);
@@ -188,6 +188,9 @@ function series_admin_refresh(array $body, string $seriesDir = ADMIN_SERIES_DIR)
     }
     $dryRun = !empty($body['dry_run']);
     $argv = series_admin_build_refresh_argv((string) $seriesId, $path, $dryRun);
+    if ($maxVideos !== null) {
+        $argv[] = "--max-videos=$maxVideos";
+    }
     $result = admin_run_subprocess($argv);
     return ['dry_run' => $dryRun] + $result;
 }
@@ -239,7 +242,7 @@ function series_admin_build_import_argv(string $newSeriesId, string $outputPath,
 }
 
 /** @return array{exitCode:int, stdout:string, stderr:string, dry_run:bool} */
-function series_admin_new_import(array $body, string $seriesDir = ADMIN_SERIES_DIR): array
+function series_admin_new_import(array $body, string $seriesDir = ADMIN_SERIES_DIR, ?int $maxVideos = null): array
 {
     $newSeriesId = $body['series_id'] ?? null;
     if (!is_string($newSeriesId) || $newSeriesId === '') {
@@ -266,8 +269,36 @@ function series_admin_new_import(array $body, string $seriesDir = ADMIN_SERIES_D
     }
 
     $argv = series_admin_build_import_argv($newSeriesId, $outputPath, $body, $dryRun);
+    if ($maxVideos !== null) {
+        $argv[] = "--max-videos=$maxVideos";
+    }
     $result = admin_run_subprocess($argv);
     return ['dry_run' => $dryRun] + $result;
+}
+
+/** Registers episodes in Moderation and enforces Studio's 500-episode cap on tenant series. */
+function series_admin_tenant_post_write(array $org, string $seriesPath): bool
+{
+    $series = YouTubeSeriesWriter::read($seriesPath);
+    if ($series === null || !is_array($series['episodes'] ?? null)) {
+        return false;
+    }
+    $cap = 500;
+    if (count($series['episodes']) > $cap) {
+        $series['episodes'] = array_slice($series['episodes'], 0, $cap);
+        YouTubeSeriesWriter::write($seriesPath, $series);
+    }
+    $hasApproved = false;
+    foreach ($series['episodes'] as $ep) {
+        if (!is_array($ep)) {
+            continue;
+        }
+        Moderation::registerOne((int) $org['id'], $ep);
+        if (($ep['status'] ?? null) === 'approved') {
+            $hasApproved = true;
+        }
+    }
+    return $hasApproved;
 }
 
 // ---------------------------------------------------------------------
@@ -291,16 +322,81 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
-            if ($ctx['org'] !== null && $action !== 'save_episode') {
-                series_admin_tenant_import_limit($ctx['org']);
+            if ($ctx['org'] === null) {
+                $result = match ($action) {
+                    'save_episode' => series_admin_save_episode($body, $ctx['series']),
+                    'refresh' => series_admin_refresh($body, $ctx['series']),
+                    'new_import' => series_admin_new_import($body, $ctx['series']),
+                    default => throw new AdminValidationError('Unknown action.'),
+                };
+                admin_json_response(200, ['ok' => true] + $result);
             }
-            $result = match ($action) {
-                'save_episode' => series_admin_save_episode($body, $ctx['series']),
-                'refresh' => series_admin_refresh($body, $ctx['series']),
-                'new_import' => series_admin_new_import($body, $ctx['series']),
-                default => throw new AdminValidationError('Unknown action.'),
-            };
-            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
+
+            foreach (['Moderation', 'Providers'] as $class) {
+                require_once __DIR__ . "/app/$class.php";
+            }
+            $org = $ctx['org'];
+            $user = $ctx['user'];
+            if ($action !== 'save_episode') {
+                series_admin_tenant_import_limit($org);
+            }
+            $result = Orgs::withLock($org['public_id'], static function () use ($action, $body, $ctx, $org, $user): array {
+                if ($action === 'save_episode') {
+                    $seriesPath = admin_existing_series_path($body['series_id'] ?? null, $ctx['series']);
+                    if ($seriesPath === null) {
+                        throw new AdminValidationError('Unknown or invalid series_id.');
+                    }
+                    $series = YouTubeSeriesWriter::read($seriesPath);
+                    $episode = null;
+                    foreach ($series['episodes'] ?? [] as $ep) {
+                        if (is_array($ep) && ($ep['id'] ?? null) === ($body['episode_id'] ?? null)) {
+                            $episode = $ep;
+                            break;
+                        }
+                    }
+                    if ($episode !== null) {
+                        $source = is_array($episode['source'] ?? null) ? $episode['source'] : [];
+                        $key = Moderation::key($source + ['media_url' => $episode['media_url'] ?? $episode['source_url'] ?? null]);
+                        if (($body['status'] ?? null) === 'approved' && $key !== null && Moderation::isBlocked($key)) {
+                            throw new ApiError('That media was removed from CURTV and cannot be approved.', 403);
+                        }
+                        Moderation::registerOne((int) $org['id'], $episode);
+                    }
+                    $res = series_admin_save_episode($body, $ctx['series']);
+                    if (($body['status'] ?? null) === 'approved') {
+                        Db::run("UPDATE channels SET review_state = 'submitted' WHERE org_id = ? AND review_state = 'approved'", [$org['id']]);
+                    }
+                    Audit::log('series.save_episode', (int) $user['id'], (int) $org['id'], (string) ($body['series_id'] ?? '') . ':' . (string) ($body['episode_id'] ?? ''));
+                    return $res;
+                }
+                if ($action === 'refresh') {
+                    $seriesPath = admin_existing_series_path($body['series_id'] ?? null, $ctx['series']);
+                    if ($seriesPath === null) {
+                        throw new AdminValidationError('Unknown or invalid series_id.');
+                    }
+                    $res = series_admin_refresh($body, $ctx['series'], 200);
+                    if (empty($body['dry_run']) && $res['exitCode'] === 0) {
+                        if (series_admin_tenant_post_write($org, $seriesPath)) {
+                            Db::run("UPDATE channels SET review_state = 'submitted' WHERE org_id = ? AND review_state = 'approved'", [$org['id']]);
+                        }
+                        Audit::log('series.refresh', (int) $user['id'], (int) $org['id'], (string) ($body['series_id'] ?? ''));
+                    }
+                    return $res;
+                }
+                if ($action === 'new_import') {
+                    $res = series_admin_new_import($body, $ctx['series'], 200);
+                    $seriesPath = admin_existing_series_path($body['series_id'] ?? null, $ctx['series']);
+                    if (empty($body['dry_run']) && $res['exitCode'] === 0 && $seriesPath !== null) {
+                        if (series_admin_tenant_post_write($org, $seriesPath)) {
+                            Db::run("UPDATE channels SET review_state = 'submitted' WHERE org_id = ? AND review_state = 'approved'", [$org['id']]);
+                        }
+                        Audit::log('series.import', (int) $user['id'], (int) $org['id'], (string) ($body['series_id'] ?? ''));
+                    }
+                    return $res;
+                }
+                throw new AdminValidationError('Unknown action.');
+            });
+            admin_json_response(200, ['ok' => true] + StudioContext::scrub($result));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);

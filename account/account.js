@@ -1,33 +1,13 @@
 // Sign-up, sign-in and "My channels". All content is set with textContent /
 // value, never innerHTML: names and titles are other people's input.
 
-const app = document.getElementById("app");
-const statusLine = document.getElementById("status");
-let csrf = "";
+import { api, el, statusLine } from "../js/dom.js";
 
-async function request(url, payload) {
-  const r = await fetch(url, payload
-    ? { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(payload) }
-    : { cache: "no-store" });
-  const body = await r.json().catch(() => null);
-  if (!r.ok || !body?.ok) throw new Error(body?.error || `Request failed (HTTP ${r.status})`);
-  if (body.csrf) csrf = body.csrf;
-  return body;
-}
+const app = document.getElementById("app");
+const { say, run } = statusLine();
+const request = api("../api/auth.php?action=session");
 const auth = (action, data = {}) => request("../api/auth.php", { action, ...data });
 const studio = (action, data = {}) => request("../api/studio.php", { action, ...data });
-
-function el(tag, props = {}, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children.filter((c) => c != null));
-  return node;
-}
-
-const say = (text) => { statusLine.textContent = text; };
-const run = async (fn) => {
-  say("");
-  try { await fn(); } catch (err) { say(err.message); }
-};
 const button = (label, onClick, quiet = false) =>
   el("button", { type: "button", className: quiet ? "quiet" : "", onclick: () => run(onClick) }, label);
 
@@ -228,10 +208,16 @@ function storagePanel(org) {
     const picker = el("input", { type: "file", ariaLabel: "File to upload", accept: ".mp4,.m4v,.webm,.mp3,.m4a,.jpg,.png,.webp" });
     const progress = el("progress", { max: 1, value: 0, hidden: true });
     picker.onchange = () => run(async () => {
+      if (!picker.files?.[0]) return;
       picker.disabled = true;
-      await upload(org.id, picker.files[0], progress);
-      await load();
-      say("Uploaded. It can be used once it has been checked (usually within a minute).");
+      try {
+        await upload(org.id, picker.files[0], progress);
+        await load();
+        say("Uploaded. It can be used once it has been checked (usually within a minute).");
+      } finally {
+        picker.disabled = false;
+        picker.value = "";
+      }
     });
     body.replaceChildren(...[
       el("p", {}, d.quota ? `${size(d.used)} of ${size(d.quota)} used.` : "No storage plan: you can still use your own hosting."),
@@ -242,7 +228,8 @@ function storagePanel(org) {
       el("ul", {}, ...d.files.map((f) => el("li", {},
         `${f.filename} · ${size(f.bytes)} · ${f.status}${f.in_use ? "" : " · unused"}${f.problem ? ` · ${f.problem}` : ""} `,
         button("Delete", async () => {
-          await request("../api/storage.php", { action: "delete", org_id: org.id, asset: f.id, force: !f.in_use || confirm("A channel uses this file. Delete anyway?") });
+          if (f.in_use && !confirm("A channel uses this file. Delete anyway?")) return;
+          await request("../api/storage.php", { action: "delete", org_id: org.id, asset: f.id, force: f.in_use });
           await load();
         }, true)))),
       org.role === "owner" ? billingPanel(org, "storage") : null,
@@ -384,7 +371,7 @@ function channelCard(c) {
             ["editorial_statement", "Editorial philosophy", { type: "textarea", value: b.editorial_statement, required: false }],
             ["category", "Category", { value: b.category || "", required: false }],
             ["tags", "Tags (comma separated)", { value: (b.tags || []).join(", "), required: false }],
-            ["accent", "Accent colour", { type: "color", value: "#4dd8e6" }],
+            ["accent", "Accent colour", { type: "color", value: b.theme?.accent || "#4dd8e6" }],
             ["regions", "Available in (country codes, empty for everywhere)", { value: (b.regions || []).join(", "), required: false }],
             ["technical_requirements", "Playback requirements", { value: b.technical_requirements || "", required: false }],
           ], "Save", async (v) => { await send("update_channel", v); await start(); say("Saved."); }),
@@ -412,16 +399,18 @@ function channelCard(c) {
 
 async function start() {
   const session = await request("../api/auth.php?action=session");
-  csrf = session.csrf;
   if (session.user) await dashboard(session.user);
   else signedOut();
 }
 
-/** Email links arrive as #verify=<token> / #reset=<token>. */
+/** Email links arrive as #verify=<token> / #reset=<token>; checkout returns with #billing. */
 async function handleLink() {
   const [key, token] = location.hash.slice(1).split("=");
   if (location.hash) history.replaceState(null, "", location.pathname);
   await start();
+  if (key === "billing") {
+    say("Returned from checkout. Refresh billing status if your plan has not updated yet.");
+  }
   if (key === "verify" && token) {
     app.replaceChildren(el("section", {}, form("Confirm your email", [["password", "The password you chose when signing up", { type: "password", autocomplete: "current-password" }]], "Verify",
       async (v) => { const r = await auth("verify", { token, ...v }); await start(); say(r.message); })));

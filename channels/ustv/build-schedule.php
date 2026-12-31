@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 // channels/ustv/build-schedule.php
 //
 // Converts ../../playlist.json -- the recurring, Drive-backed schedule
@@ -26,13 +31,16 @@ declare(strict_types=1);
 // Re-run this (`php channels/ustv/build-schedule.php`) whenever
 // playlist.json's lineup changes.
 
+require_once __DIR__ . '/../../server/lib/JsonFile.php';
+
 const ROOT = __DIR__ . '/../..';
 const PLAYLIST_PATH = ROOT . '/playlist.json';
 const OUTPUT_PATH = __DIR__ . '/schedule.json';
+const DRIVE_FILE_ID_PATTERN = '/^[A-Za-z0-9_-]{10,128}$/';
 
 function main(): int
 {
-    $playlist = json_decode((string) file_get_contents(PLAYLIST_PATH), true);
+    $playlist = JsonFile::read(PLAYLIST_PATH);
     if (!is_array($playlist) || empty($playlist['recurring']) || !is_array($playlist['entries'] ?? null)) {
         fwrite(STDERR, "playlist.json must be the recurring {\"entries\": [...]} format.\n");
         return 1;
@@ -49,28 +57,67 @@ function main(): int
     $blocks = [];
     $show = null;
     $blockStart = 0;
+    $prevEnd = null;
     foreach ($entries as $entry) {
         $title = (string) ($entry['title'] ?? $entry['id']);
         $name = preg_replace('/\s*\(\d+\/\d+\)\s*$/', '', $title) ?? $title;
-        if ($show === null || $show !== $name) {
-            $show = $name;
-            $blockStart = (int) $entry['startSec'];
-            $blocks[] = ['show' => $name, 'items' => []];
-        }
-        if (empty($entry['driveFileId'])) {
-            fwrite(STDERR, "Skipping \"{$title}\": no driveFileId (only driveFileId entries are supported here).\n");
+        $startSec = (int) $entry['startSec'];
+        $endSec = (int) $entry['endSec'];
+        if ($endSec <= $startSec) {
+            fwrite(STDERR, "Skipping \"{$title}\": endSec must be after startSec.\n");
             continue;
+        }
+        $fileId = $entry['driveFileId'] ?? null;
+        if (!is_string($fileId) || preg_match(DRIVE_FILE_ID_PATTERN, $fileId) !== 1) {
+            fwrite(STDERR, "Skipping \"{$title}\": missing or invalid driveFileId.\n");
+            continue;
+        }
+        if ($show === null || $show !== $name) {
+            if ($prevEnd === null && $startSec > 0) {
+                $blocks[] = [
+                    'show' => 'Gap',
+                    'items' => [[
+                        'type' => 'gap',
+                        'start' => 0,
+                        'duration' => $startSec,
+                    ]],
+                ];
+            } elseif ($prevEnd !== null && $startSec > $prevEnd && $blocks) {
+                $blocks[count($blocks) - 1]['items'][] = [
+                    'type' => 'gap',
+                    'start' => $prevEnd - $blockStart,
+                    'duration' => $startSec - $prevEnd,
+                ];
+            }
+            $show = $name;
+            $blockStart = $startSec;
+            $blocks[] = ['show' => $name, 'items' => []];
+        } elseif ($prevEnd !== null && $startSec > $prevEnd) {
+            $blocks[count($blocks) - 1]['items'][] = [
+                'type' => 'gap',
+                'start' => $prevEnd - $blockStart,
+                'duration' => $startSec - $prevEnd,
+            ];
         }
         $blocks[count($blocks) - 1]['items'][] = [
             'type' => 'video',
             'id' => $entry['id'],
-            'start' => (int) $entry['startSec'] - $blockStart,
-            'duration' => (int) $entry['endSec'] - (int) $entry['startSec'],
+            'start' => $startSec - $blockStart,
+            'duration' => $endSec - $startSec,
             'title' => $title,
             // Relative to channels/index.html and channels/watch.html (both
             // one level under the project root, same as ../cache/ is) --
             // not to this script's own location.
-            'media_url' => "../cache/{$entry['driveFileId']}.mp4",
+            'media_url' => "../cache/{$fileId}.mp4",
+        ];
+        $prevEnd = $endSec;
+    }
+
+    if ($prevEnd !== null && $prevEnd < 86400 && $blocks) {
+        $blocks[count($blocks) - 1]['items'][] = [
+            'type' => 'gap',
+            'start' => $prevEnd - $blockStart,
+            'duration' => 86400 - $prevEnd,
         ];
     }
 
@@ -79,12 +126,12 @@ function main(): int
         if (!$b['items']) {
             continue;
         }
-        $duration = array_sum(array_map(static fn(array $i): int => $i['duration'], $b['items']));
+        $last = $b['items'][count($b['items']) - 1];
+        $duration = (int) $last['start'] + (int) $last['duration'];
         $schedule['blocks'][] = ['duration' => $duration, 'items' => $b['items']];
     }
 
-    $json = json_encode($schedule, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    file_put_contents(OUTPUT_PATH, $json . "\n");
+    JsonFile::writeAtomic(OUTPUT_PATH, $schedule);
 
     $itemCount = array_sum(array_map(static fn(array $b): int => count($b['items']), $schedule['blocks']));
     fwrite(STDOUT, 'Wrote ' . OUTPUT_PATH . ' (' . count($schedule['blocks']) . " blocks, {$itemCount} items)\n");

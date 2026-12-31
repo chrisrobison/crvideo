@@ -112,10 +112,10 @@ That is 510 PHP and 236 Node tests. These tests do not cover browser playback.
 - **USTV (repo root + `scheduler/`)** -- the original, single-channel
   system this grew out of: one Google Drive folder of video segments,
   a hand/UI-edited `playlist.json`, and a clock-synced player
-  (`sync-player.html`) that joins the "broadcast" already in progress
+  (`legacy/sync-player.html`) that joins the "broadcast" already in progress
   based on the current time, the same way real TV works. It's still
   live: the channel guide's **channel 1, USTV**, is this exact lineup,
-  embedded via `sync-player.html`. `scheduler/` (branded "CURTV Admin")
+  embedded via `legacy/sync-player.html`. `scheduler/` (branded "CURTV Admin")
   is its admin UI, later extended with the channel guide's own editorial
   tooling (see "Admin / editorial tooling" below) rather than replaced.
 
@@ -137,7 +137,7 @@ Then open:
 | `/channels/channel.html?ch=science` | One channel with room to read: live preview, full day lineup, the shows it carries. |
 | `/channels/browse.html` | The viewer Finder: search every show as posters, a list, or by channel. |
 | `/channels/watch.html?ch=science` | One channel, full-viewport, deep-linkable (any `channels/<id>`). |
-| `/sync-player.html` | USTV's standalone clock-synced player. |
+| `/legacy/sync-player.html` | USTV's standalone clock-synced player. |
 | `/scheduler/` | CURTV Admin: the Drive/playlist admin tool, plus the SERIES/PROGRAMMING editorial tabs. |
 
 A few pieces need credentials to do anything live (YouTube imports, the
@@ -154,7 +154,7 @@ globs for it). Today's lineup:
 
 | # | id | Name | What it is |
 | - | -- | ---- | ---------- |
-| 1 | `ustv` | USTV | A retro 24-hour lineup (Midnight Movies, Signal Sunrise, Revolution Rising, Mid-Day Music Videos, Musical Crafternoon, Prime Time Live) -- USTV's original Drive-backed stream, embedded via `sync-player.html`. |
+| 1 | `ustv` | USTV | A retro 24-hour lineup (Midnight Movies, Signal Sunrise, Revolution Rising, Mid-Day Music Videos, Musical Crafternoon, Prime Time Live) -- USTV's original Drive-backed stream, embedded via `legacy/sync-player.html`. |
 | 2 | `film-day-at-school` | Film Day at School | Vintage classroom films from the Internet Archive: atomic drills, good manners, and the miracle of zinc. |
 | 3 | `science` | Science & Engineering | A 12-hour, 12-show recurring lineup: Techmoan, SciShow, Plasma Channel, Real Engineering, Stuff Made Here, and more. |
 | 4 | `lecture-hall` | The Lecture Hall | Full-length university courses and public talks from MIT, scientists, educators, and historians. |

@@ -12,9 +12,11 @@
 // browser to the account page; writes carry the session's CSRF token.
 
 import { CHANNELS_URL } from "../../channels/broadcast.js";
+import { TOPICS, subscribe } from "../../js/bus.js";
 
 // scheduler/?org=<id> is a broadcaster's Studio: every endpoint is scoped to it.
 const ORG = typeof location === "undefined" ? null : new URLSearchParams(location.search).get("org");
+export const STUDIO_ORG = /^[0-9a-f]{32}$/.test(ORG || "") ? ORG : null;
 const scoped = (url) => (ORG ? `${url}${url.includes("?") ? "&" : "?"}org=${encodeURIComponent(ORG)}` : url);
 
 const SERIES_ENDPOINT = "../server/series-admin.php";
@@ -25,25 +27,75 @@ const EXPLORER_ENDPOINT = "../server/explorer-admin.php";
 
 const ACCOUNT_PAGE = "../account/";
 const SESSION_ENDPOINT = "../api/auth.php?action=session";
+const GET_CACHE_TTL_MS = 15000;
+
+const getCache = new Map();
+let csrfPromise = null;
+
+export function clearAdminApiCache() {
+  getCache.clear();
+}
+
+subscribe(TOPICS.STUDIO_CHANGED, () => clearAdminApiCache());
 
 async function parse(r) {
-  if (r.status === 401) location.href = `${ACCOUNT_PAGE}#signin`;
+  if (r.status === 401 && typeof location !== "undefined") location.href = `${ACCOUNT_PAGE}#signin`;
   const body = await r.json().catch(() => null);
-  if (!r.ok || !body?.ok) throw new Error(body?.error || `Request failed (HTTP ${r.status})`);
+  if (!r.ok || !body?.ok) {
+    const err = new Error(body?.error || `Request failed (HTTP ${r.status})`);
+    err.status = r.status;
+    throw err;
+  }
   return body;
 }
 
-async function getJson(url) {
-  return parse(await fetch(url === SESSION_ENDPOINT ? url : scoped(url), { cache: "no-store" }));
+function getCsrf(force = false) {
+  if (!csrfPromise || force) {
+    csrfPromise = fetch(SESSION_ENDPOINT, { cache: "no-store" })
+      .then(parse)
+      .then((r) => r.csrf)
+      .catch((err) => {
+        csrfPromise = null;
+        throw err;
+      });
+  }
+  return csrfPromise;
 }
 
-async function postJson(url, payload) {
-  const { csrf } = await getJson(SESSION_ENDPOINT);
-  return parse(await fetch(scoped(url), {
+async function getJson(url, { cache = true } = {}) {
+  const target = url === SESSION_ENDPOINT ? url : scoped(url);
+  if (!cache || url === SESSION_ENDPOINT) {
+    return parse(await fetch(target, { cache: "no-store" }));
+  }
+  const hit = getCache.get(target);
+  if (hit && Date.now() - hit.at < GET_CACHE_TTL_MS) return hit.promise;
+  const promise = fetch(target, { cache: "no-store" })
+    .then(parse)
+    .catch((err) => {
+      if (getCache.get(target)?.promise === promise) getCache.delete(target);
+      throw err;
+    });
+  getCache.set(target, { at: Date.now(), promise });
+  return promise;
+}
+
+async function postJson(url, payload, retried = false) {
+  const csrf = await getCsrf(retried);
+  const r = await fetch(scoped(url), {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
     body: JSON.stringify(payload),
-  }));
+  });
+  if (r.status === 403 && !retried) {
+    const clone = await r.clone().json().catch(() => null);
+    if (/csrf|token/i.test(clone?.error || "")) {
+      csrfPromise = null;
+      return postJson(url, payload, true);
+    }
+  }
+  const body = await parse(r);
+  clearAdminApiCache();
+  return body;
 }
 
 export const seriesAdminApi = {

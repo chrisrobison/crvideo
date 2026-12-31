@@ -104,9 +104,12 @@ function announcer_admin_list(string $channelsDir = ADMIN_CHANNELS_DIR): array
 /** Strips anything that isn't meant for the editor UI (nothing secret
  *  lives in config.php/announcer.json today, but authToken could arrive
  *  via config.local.php/env -- never echo it back to the browser). */
-function announcer_admin_public_config(array $config): array
+function announcer_admin_public_config(array $config, bool $isTenant = false): array
 {
-    unset($config['tts']['authToken']);
+    unset($config['tts']['authToken'], $config['tts']['_authTokenEndpoint']);
+    if ($isTenant) {
+        unset($config['tts']['endpoint'], $config['writer']['bin'], $config['mediaRoot']);
+    }
     return $config;
 }
 
@@ -224,6 +227,10 @@ function announcer_admin_normalize_config(mixed $config): array
             if (!is_string($tts['endpoint']) || strlen($tts['endpoint']) > 300 || !preg_match('#^https?://#i', $tts['endpoint'])) {
                 throw new AnnouncerAdminValidationError('tts.endpoint must be an http(s) URL.');
             }
+            $endpointError = KokoroHttpTtsProvider::validateEndpoint($tts['endpoint']);
+            if ($endpointError !== null) {
+                throw new AnnouncerAdminValidationError($endpointError);
+            }
             $out['tts']['endpoint'] = $tts['endpoint'];
         }
     }
@@ -231,15 +238,37 @@ function announcer_admin_normalize_config(mixed $config): array
     return $out;
 }
 
+/** Applies platform-controlled pins onto a tenant channel config array. */
+function announcer_admin_apply_tenant_pins(array $org, array $config): array
+{
+    unset($config['tts']);
+    $config['writer'] = ['provider' => Orgs::plan($org['plan'])['ai_writer'] ? 'claude-cli' : 'template'];
+    $config['mediaRoot'] = "media/announcements/t/{$org['public_id']}";
+    // Strip free-form LLM style/tone prompts from tenant configs (safe preset defaults apply at runtime).
+    $allowedStyles = ['Clear, friendly broadcast announcer', 'Warm, calm public radio host', 'Crisp, upbeat station announcer', ''];
+    $allowedTones = ['Neutral, warm', 'Calm, thoughtful', 'Upbeat, energetic', 'Dry, understated', ''];
+    if (!in_array($config['style'] ?? '', $allowedStyles, true)) {
+        $config['style'] = '';
+    }
+    if (!in_array($config['tone'] ?? '', $allowedTones, true)) {
+        $config['tone'] = '';
+    }
+    return $config;
+}
+
 /** @return array{config: array<string,mixed>} */
-function announcer_admin_save_config(array $body, string $channelsDir = ADMIN_CHANNELS_DIR): array
+function announcer_admin_save_config(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, ?array $tenantOrg = null): array
 {
     $channelId = $body['channel_id'] ?? null;
     $dir = admin_existing_channel_dir($channelId, $channelsDir);
     if ($dir === null) {
         throw new AnnouncerAdminValidationError('Unknown or invalid channel_id.');
     }
-    $normalized = announcer_admin_normalize_config($body['config'] ?? null);
+    $rawConfig = $body['config'] ?? null;
+    if ($tenantOrg !== null && is_array($rawConfig)) {
+        unset($rawConfig['tts'], $rawConfig['writer'], $rawConfig['mediaRoot']);
+    }
+    $normalized = announcer_admin_normalize_config($rawConfig);
 
     // Merge onto the EXISTING raw announcer.json (same posture as
     // channel_admin_save_catalog()/save_programming() only touching the
@@ -253,9 +282,12 @@ function announcer_admin_save_config(array $body, string $channelsDir = ADMIN_CH
     $existingPath = "$dir/announcer.json";
     $existing = is_file($existingPath) ? json_decode((string) file_get_contents($existingPath), true) : null;
     $merged = AnnouncerConfig::mergeDeep(is_array($existing) ? $existing : [], $normalized);
+    if ($tenantOrg !== null) {
+        $merged = announcer_admin_apply_tenant_pins($tenantOrg, $merged);
+    }
 
     admin_atomic_write_json($existingPath, $merged);
-    return ['config' => $merged];
+    return ['config' => $tenantOrg !== null ? announcer_admin_public_config($merged, true) : $merged];
 }
 
 /** @return array{voices: list<string>, error: ?string} */
@@ -280,10 +312,10 @@ function announcer_admin_root_args(string $channelsDir): array
 function announcer_admin_tenant_guard(array $org, string $action, array $body): array
 {
     if (isset($body['config']) && is_array($body['config'])) {
-        unset($body['config']['tts'], $body['config']['writer']);
-    }
-    if (in_array($action, ['regenerate', 'generate_queue', 'preview_voice'], true)) {
-        Usage::consume($org, 'announcements', 1);
+        unset($body['config']['tts'], $body['config']['writer'], $body['config']['mediaRoot']);
+        if (!empty($body['config']['enabled']) && (Orgs::limits($org)['announcements_per_month'] ?? 0) <= 0) {
+            throw new ApiError("Your plan does not include announcer generation.", 403);
+        }
     }
     return $body;
 }
@@ -297,10 +329,8 @@ function announcer_admin_tenant_pin(array $org, string $channelDir): void
     if (!is_array($config)) {
         return;
     }
-    unset($config['tts']);
-    $config['writer'] = ['provider' => Orgs::plan($org['plan'])['ai_writer'] ? 'claude-cli' : 'template'];
-    $config['mediaRoot'] = "media/announcements/t/{$org['public_id']}";
-    admin_atomic_write_json($path, $config);
+    $pinned = announcer_admin_apply_tenant_pins($org, $config);
+    admin_atomic_write_json($path, $pinned);
 }
 
 /** @return list<string> */
@@ -356,7 +386,7 @@ function announcer_admin_regenerate(array $body, string $channelsDir = ADMIN_CHA
 }
 
 /** @return array{exitCode:int, stdout:string, stderr:string} */
-function announcer_admin_generate_queue(array $body, string $channelsDir = ADMIN_CHANNELS_DIR): array
+function announcer_admin_generate_queue(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, ?int $maxEnqueue = null): array
 {
     $channelId = $body['channel_id'] ?? null;
     $dir = admin_existing_channel_dir($channelId, $channelsDir);
@@ -367,12 +397,15 @@ function announcer_admin_generate_queue(array $body, string $channelsDir = ADMIN
         throw new AnnouncerAdminValidationError('This channel has no announcer.json yet -- save a config first.');
     }
     $argv = [admin_php_binary(), ADMIN_ROOT . '/channels/announce.php', "--channel=$channelId", '--verbose'];
+    if ($maxEnqueue !== null) {
+        $argv[] = '--max-enqueue=' . max(0, $maxEnqueue);
+    }
     $argv = array_merge($argv, announcer_admin_root_args($channelsDir));
     return admin_run_subprocess($argv);
 }
 
 /** @return array{url: string} */
-function announcer_admin_preview_voice(array $body, string $channelsDir = ADMIN_CHANNELS_DIR): array
+function announcer_admin_preview_voice(array $body, string $channelsDir = ADMIN_CHANNELS_DIR, ?array $tenantOrg = null): array
 {
     $channelId = $body['channel_id'] ?? null;
     $dir = admin_existing_channel_dir($channelId, $channelsDir);
@@ -390,8 +423,10 @@ function announcer_admin_preview_voice(array $body, string $channelsDir = ADMIN_
         throw new AnnouncerAdminValidationError('This channel is configured to use the mock TTS provider -- nothing real to preview.');
     }
 
-    $mediaRoot = is_string($config['mediaRoot'] ?? null) ? $config['mediaRoot'] : 'media/announcements';
-    $previewDir = rtrim(ADMIN_ROOT, '/') . '/' . trim($mediaRoot, '/') . "/$channelId/.previews";
+    $mediaRoot = $tenantOrg !== null
+        ? "media/announcements/t/{$tenantOrg['public_id']}"
+        : (is_string($config['mediaRoot'] ?? null) ? $config['mediaRoot'] : 'media/announcements');
+    $previewDir = rtrim(ADMIN_ROOT, '/') . '/' . trim($mediaRoot, '/') . "/$channelId/previews";
     if (!is_dir($previewDir) && !mkdir($previewDir, 0775, true) && !is_dir($previewDir)) {
         throw new RuntimeException("Failed to create directory: $previewDir");
     }
@@ -411,7 +446,7 @@ function announcer_admin_preview_voice(array $body, string $channelsDir = ADMIN_
         throw new RuntimeException("Voice preview encoding failed: {$encoded['error']}");
     }
 
-    return ['url' => '/' . trim($mediaRoot, '/') . "/$channelId/.previews/$voice.mp3?t=" . time()];
+    return ['url' => '/' . trim($mediaRoot, '/') . "/$channelId/previews/$voice.mp3?t=" . time()];
 }
 
 /** @return array{ok: true} */
@@ -449,10 +484,18 @@ if (admin_is_entry_script(__FILE__)) {
     ]);
 
     try {
+        $isTenant = $ctx['org'] !== null;
         if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $action = $_GET['action'] ?? null;
             if ($action === 'list') {
-                admin_json_response(200, ['ok' => true, 'channels' => announcer_admin_list($ctx['channels'])]);
+                $list = announcer_admin_list($ctx['channels']);
+                if ($isTenant) {
+                    foreach ($list as &$row) {
+                        $row['config'] = announcer_admin_public_config($row['config'], true);
+                    }
+                    unset($row);
+                }
+                admin_json_response(200, ['ok' => true, 'channels' => $list]);
             }
             if ($action === 'voices') {
                 $result = announcer_admin_voices((string) ($_GET['channel_id'] ?? ''), $ctx['channels']);
@@ -464,21 +507,66 @@ if (admin_is_entry_script(__FILE__)) {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = admin_read_json_body();
             $action = $body['action'] ?? null;
-            if ($ctx['org'] !== null) {
-                $body = announcer_admin_tenant_guard($ctx['org'], (string) $action, $body);
+            if (!$isTenant) {
+                $result = match ($action) {
+                    'save_config' => announcer_admin_save_config($body, $ctx['channels']),
+                    'preview_voice' => announcer_admin_preview_voice($body, $ctx['channels']),
+                    'regenerate' => announcer_admin_regenerate($body, $ctx['channels']),
+                    'generate_queue' => announcer_admin_generate_queue($body, $ctx['channels']),
+                    'approve_script' => announcer_admin_approve_script($body, $ctx['channels']),
+                    default => throw new AnnouncerAdminValidationError('Unknown action.'),
+                };
+                admin_json_response(200, ['ok' => true] + $result);
             }
-            $result = match ($action) {
-                'save_config' => announcer_admin_save_config($body, $ctx['channels']),
-                'preview_voice' => announcer_admin_preview_voice($body, $ctx['channels']),
-                'regenerate' => announcer_admin_regenerate($body, $ctx['channels']),
-                'generate_queue' => announcer_admin_generate_queue($body, $ctx['channels']),
-                'approve_script' => announcer_admin_approve_script($body, $ctx['channels']),
-                default => throw new AnnouncerAdminValidationError('Unknown action.'),
-            };
-            if ($ctx['org'] !== null && $action === 'save_config') {
-                announcer_admin_tenant_pin($ctx['org'], $ctx['channels'] . '/' . $body['channel_id']);
-            }
-            admin_json_response(200, ['ok' => true] + ($ctx['org'] === null ? $result : StudioContext::scrub($result)));
+
+            $org = $ctx['org'];
+            $user = $ctx['user'];
+            $body = announcer_admin_tenant_guard($org, (string) $action, $body);
+            $result = Orgs::withLock($org['public_id'], static function () use ($action, $body, $ctx, $org, $user): array {
+                if ($action === 'generate_queue') {
+                    $limit = (int) (Orgs::limits($org)['announcements_per_month'] ?? 0);
+                    $remaining = $limit - Usage::used((int) $org['id'], 'announcements');
+                    if ($remaining <= 0) {
+                        throw new ApiError("Your plan's monthly announcements allowance is used up.", 403);
+                    }
+                    $channelDir = admin_existing_channel_dir($body['channel_id'] ?? null, $ctx['channels']);
+                    $before = $channelDir !== null ? ((new JobQueue($channelDir))->counts()['pending'] ?? 0) : 0;
+                    $res = announcer_admin_generate_queue($body, $ctx['channels'], $remaining);
+                    if ($res['exitCode'] === 0 && $channelDir !== null) {
+                        if (preg_match('/\benqueued=(\d+)\b/', $res['stdout'], $m) === 1) {
+                            $enqueued = (int) $m[1];
+                        } else {
+                            $after = (new JobQueue($channelDir))->counts()['pending'] ?? 0;
+                            $enqueued = max(0, $after - $before);
+                        }
+                        if ($enqueued > 0) {
+                            Usage::consume($org, 'announcements', min($enqueued, $remaining));
+                        }
+                    }
+                    Audit::log('announcer.generate_queue', (int) $user['id'], (int) $org['id'], (string) ($body['channel_id'] ?? ''));
+                    return $res;
+                }
+                if (in_array($action, ['regenerate', 'preview_voice'], true)) {
+                    $channelDir = admin_existing_channel_dir($body['channel_id'] ?? null, $ctx['channels']);
+                    if ($channelDir === null) {
+                        throw new AnnouncerAdminValidationError('Unknown or invalid channel_id.');
+                    }
+                    if ($action === 'regenerate' && !is_file("$channelDir/announcer.json")) {
+                        throw new AnnouncerAdminValidationError('This channel has no announcer.json yet -- save a config first.');
+                    }
+                    Usage::consume($org, 'announcements', 1);
+                }
+                $res = match ($action) {
+                    'save_config' => announcer_admin_save_config($body, $ctx['channels'], $org),
+                    'preview_voice' => announcer_admin_preview_voice($body, $ctx['channels'], $org),
+                    'regenerate' => announcer_admin_regenerate($body, $ctx['channels']),
+                    'approve_script' => announcer_admin_approve_script($body, $ctx['channels']),
+                    default => throw new AnnouncerAdminValidationError('Unknown action.'),
+                };
+                Audit::log("announcer.$action", (int) $user['id'], (int) $org['id'], (string) ($body['channel_id'] ?? ''));
+                return $res;
+            });
+            admin_json_response(200, ['ok' => true] + StudioContext::scrub($result));
         }
 
         admin_json_response(405, ['ok' => false, 'error' => 'GET or POST only.']);

@@ -4,10 +4,11 @@
 
 import { baseComponentCSS } from "../../utils.js";
 import { posterFrame } from "./media-peaks.js";
+import { mediaUrl as sharedMediaUrl } from "../ui-kit.js";
 
 export const REPO_ROOT = new URL("../../../../", import.meta.url);
-/** Repo-root-relative bump path ("media/...") -> absolute URL. */
-export const mediaUrl = (path) => new URL(String(path || "").replace(/^\/+/, ""), REPO_ROOT).href;
+/** Repo-root-relative bump/channel/tenant path -> absolute URL. */
+export const mediaUrl = (path) => sharedMediaUrl(path);
 
 export const studioCSS = `
   ${baseComponentCSS}

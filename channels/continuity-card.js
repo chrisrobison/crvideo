@@ -177,7 +177,7 @@ const TEMPLATE = `
 <div class="bar" hidden></div>
 `;
 
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+import { clock } from "./time-format.js";
 
 function formatCountdown(seconds) {
   const s = Math.max(0, Math.round(seconds));
@@ -296,8 +296,44 @@ export class ContinuityCard extends HTMLElementBase {
   disconnectedCallback() {
     document.removeEventListener("visibilitychange", this._onVisible);
     clearInterval(this._timer);
+    this._timer = 0;
     this._stopCanvas();
     this._stopAudio();
+  }
+
+  /** Sets all card properties together so static markup, bumper selection,
+   *  countdown, narration, and the tick interval update once per transition. */
+  configure({ channel, program, clockNow, cardSpan, template, theme, audioUrl, overlay } = {}) {
+    this._channel = channel || null;
+    this._program = program || null;
+    if (typeof clockNow === "function") this._clockNow = clockNow;
+    else if (clockNow !== undefined) this._clockNow = () => Date.now() / 1000;
+    this._template = template || null;
+    this._theme = theme || null;
+    if (cardSpan) {
+      this._cardStartsAt = cardSpan.startsAt;
+      this._cardEndsAt = cardSpan.endsAt;
+    }
+    this._audioUrl = audioUrl || null;
+    this.toggleAttribute("overlay", !!overlay);
+    this._renderStatic();
+    this._renderBumper();
+    this._tick();
+    this._syncAudio();
+    if (this.isConnected) this._startTicking();
+  }
+
+  /** Stops timers, canvas animation, narration, and background video when hidden. */
+  pause() {
+    clearInterval(this._timer);
+    this._timer = 0;
+    this._stopCanvas();
+    this._stopAudio();
+    const video = this._root.querySelector(".bgvideo");
+    if (video) {
+      video.pause?.();
+      video.removeAttribute("src");
+    }
   }
 
   /** @param {{bumpers?:Array<{id?:string,template?:string,weight?:number,background?:object,content?:object}>, quoteDecks?:Record<string,string[]>}|null} theme
@@ -404,9 +440,10 @@ export class ContinuityCard extends HTMLElementBase {
     desc.hidden = !p?.description;
     desc.textContent = p?.description || "";
     const thumb = q(".thumb");
+    thumb.referrerPolicy = "no-referrer";
     thumb.hidden = !p?.thumbnailUrl;
     if (p?.thumbnailUrl) thumb.src = p.thumbnailUrl;
-    q(".start").textContent = p ? timeFormat.format(new Date(p.startsAt * 1000)) : "";
+    q(".start").textContent = p ? clock(p.startsAt) : "";
   }
 
   /** Recomputes the countdown (and progress bar, if the card's span is known)
@@ -468,6 +505,14 @@ export class ContinuityCard extends HTMLElementBase {
     const canvas = q(".bgcanvas");
     const scrim = q(".scrim");
     this._stopCanvas();
+
+    if (this.hasAttribute("overlay")) {
+      video.hidden = true;
+      canvas.hidden = true;
+      video.pause?.();
+      video.removeAttribute("src");
+      return;
+    }
 
     const type = background?.type || null;
     video.hidden = type !== "video-loop";

@@ -111,4 +111,39 @@ final class JobQueueTest
         // not re-enqueue it once it's already done.
         Assert::false($queue->enqueue('job-1', ['n' => 1]));
     }
+
+    public function testPipelineJobIdChangesWithVoiceOrSpeedAndBuildContextsSkipsPastTransitions(): void
+    {
+        $fixtureRoot = TestFixtures::build();
+        try {
+            $pipeline = new AnnouncerPipeline(
+                "{$fixtureRoot}/channels",
+                dirname(__DIR__),
+                "{$fixtureRoot}/series",
+                $fixtureRoot,
+            );
+            $baseConfig = $pipeline->resolveConfig('test-channel');
+            $idBase = $pipeline->jobIdFor('abc123', $baseConfig);
+
+            $voiceChanged = $baseConfig;
+            $voiceChanged['voice'] = 'bf_emma';
+            Assert::true($pipeline->jobIdFor('abc123', $voiceChanged) !== $idBase, 'changing voice must change jobId');
+
+            $speedChanged = $baseConfig;
+            $speedChanged['speed'] = 1.25;
+            Assert::true($pipeline->jobIdFor('abc123', $speedChanged) !== $idBase, 'changing speed must change jobId');
+
+            $schedule = json_decode((string) file_get_contents("{$fixtureRoot}/channels/test-channel/schedule.json"), true);
+            $windowStart = strtotime((string) $schedule['_publish']['window']['start']);
+            // At windowStart + 250, cont-1 (next video start +110) and cont-2 (+220) are past, while cont-3 (+330) and cont-4 (+440) remain.
+            $contexts = $pipeline->buildContexts('test-channel', $baseConfig, $windowStart + 250);
+            $transitionIds = array_column($contexts, 'transitionId');
+            Assert::true(!in_array('cont-1', $transitionIds, true), 'past transition cont-1 must be skipped');
+            Assert::true(!in_array('cont-2', $transitionIds, true), 'past transition cont-2 must be skipped');
+            Assert::true(in_array('cont-3', $transitionIds, true), 'future transition cont-3 must remain');
+            Assert::true(in_array('channel-id', $transitionIds, true), 'non-time-bound channel-id must remain');
+        } finally {
+            TestFixtures::destroy($fixtureRoot);
+        }
+    }
 }

@@ -66,6 +66,7 @@ export class ChunkedDrivePlayer extends EventTarget {
     this.postInitOffset = 0; // byte offset right after the init segment (moov end)
     this.mediaSource = null;
     this.sourceBuffer = null;
+    this._sbQueue = Promise.resolve();
     this._streamGeneration = 0; // bumped on every seek/destroy to cancel stale async loops
     this._trimTimer && clearInterval(this._trimTimer);
     this._trimTimer = null;
@@ -162,19 +163,48 @@ export class ChunkedDrivePlayer extends EventTarget {
     await this.seek(offsetSec);
   }
 
+  _enqueueSbOp(op) {
+    const sb = this.sourceBuffer;
+    const ms = this.mediaSource;
+    const next = this._sbQueue.then(async () => {
+      if (!sb || this.sourceBuffer !== sb || !ms || ms.readyState !== "open") return;
+      await this._waitUpdateEnd(sb);
+      if (this.sourceBuffer !== sb || ms.readyState !== "open") return;
+      await op(sb, ms);
+    });
+    this._sbQueue = next.catch(() => {});
+    return next;
+  }
+
   _appendBuffer(buf) {
-    return new Promise((resolve, reject) => {
+    return this._enqueueSbOp((sb) => new Promise((resolve, reject) => {
       const onUpdateEnd = () => { cleanup(); resolve(); };
       const onError = () => { cleanup(); reject(new Error("SourceBuffer append failed")); };
       const cleanup = () => {
-        this.sourceBuffer.removeEventListener("updateend", onUpdateEnd);
-        this.sourceBuffer.removeEventListener("error", onError);
+        sb.removeEventListener("updateend", onUpdateEnd);
+        sb.removeEventListener("error", onError);
       };
-      this.sourceBuffer.addEventListener("updateend", onUpdateEnd, { once: true });
-      this.sourceBuffer.addEventListener("error", onError, { once: true });
-      try { this.sourceBuffer.appendBuffer(buf); }
+      sb.addEventListener("updateend", onUpdateEnd, { once: true });
+      sb.addEventListener("error", onError, { once: true });
+      try { sb.appendBuffer(buf); }
       catch (e) { cleanup(); reject(e); }
-    });
+    }));
+  }
+
+  _removeRange(start, end) {
+    return this._enqueueSbOp((sb) => new Promise((resolve, reject) => {
+      if (!sb.buffered.length) { resolve(); return; }
+      const onUpdateEnd = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(new Error("SourceBuffer remove failed")); };
+      const cleanup = () => {
+        sb.removeEventListener("updateend", onUpdateEnd);
+        sb.removeEventListener("error", onError);
+      };
+      sb.addEventListener("updateend", onUpdateEnd, { once: true });
+      sb.addEventListener("error", onError, { once: true });
+      try { sb.remove(start, end); }
+      catch (e) { cleanup(); reject(e); }
+    }));
   }
 
   /**
@@ -188,21 +218,24 @@ export class ChunkedDrivePlayer extends EventTarget {
   async seek(offsetSec) {
     const generation = ++this._streamGeneration; // invalidates any in-flight streaming loop from a prior seek
     if (this.sourceBuffer && this.sourceBuffer.buffered.length) {
-      try { this.sourceBuffer.remove(0, this.mediaSource.duration || Infinity); await this._waitUpdateEnd(); } catch (_) { /* ignore */ }
+      try { await this._removeRange(0, this.mediaSource?.duration || Infinity); } catch (_) { /* ignore */ }
     }
     const fragmentByteOffset = await this._locateFragment(offsetSec);
+    if (generation !== this._streamGeneration) return;
     this._streamFrom(fragmentByteOffset, generation).catch((err) => {
       if (generation === this._streamGeneration) this._emitError(err);
     });
     // Give the stream loop a moment to append the first fragment before seeking currentTime,
     // otherwise the browser has nothing buffered yet to seek into.
     await this._waitForBufferAt(offsetSec, generation);
-    this.video.currentTime = offsetSec;
+    if (generation === this._streamGeneration) {
+      this.video.currentTime = offsetSec;
+    }
   }
 
-  _waitUpdateEnd() {
-    if (!this.sourceBuffer.updating) return Promise.resolve();
-    return new Promise((resolve) => this.sourceBuffer.addEventListener("updateend", resolve, { once: true }));
+  _waitUpdateEnd(sb = this.sourceBuffer) {
+    if (!sb || !sb.updating) return Promise.resolve();
+    return new Promise((resolve) => sb.addEventListener("updateend", resolve, { once: true }));
   }
 
   async _waitForBufferAt(offsetSec, generation, timeoutMs = 15000) {
@@ -328,10 +361,10 @@ export class ChunkedDrivePlayer extends EventTarget {
 
   _trimBehind() {
     const sb = this.sourceBuffer;
-    if (!sb || sb.updating || !sb.buffered.length) return;
+    if (!sb || !sb.buffered.length) return;
     const cutoff = this.video.currentTime - BUFFER_BEHIND_KEEP_SEC;
     if (cutoff > sb.buffered.start(0) + 5) {
-      try { sb.remove(sb.buffered.start(0), cutoff); } catch (_) { /* ignore */ }
+      this._removeRange(sb.buffered.start(0), cutoff).catch(() => {});
     }
   }
 }

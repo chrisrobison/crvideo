@@ -13,7 +13,7 @@
 
 set -eu
 
-URL="${CRVIDEO_PLAYER_URL:-https://cdr2.com/crvideo/sync-player.html?unmuted}"
+URL="${CRVIDEO_PLAYER_URL:-https://cdr2.com/crvideo/legacy/sync-player.html?unmuted}"
 PROFILE_DIR="${CRVIDEO_CHROME_PROFILE:-$HOME/.config/crvideo-kiosk-chrome}"
 
 CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"

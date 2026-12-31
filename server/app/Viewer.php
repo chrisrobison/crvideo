@@ -19,7 +19,14 @@ final class Viewer
              WHERE c.public_id = ? OR c.share_token = ?',
             [$key, $key],
         );
-        if ($channel === null || $channel['review_state'] === 'suspended') {
+        if ($channel === null) {
+            return null;
+        }
+        $isStaff = $user !== null && in_array($user['platform_role'] ?? '', ['admin', 'reviewer'], true);
+        if ($isStaff && hash_equals($channel['public_id'], $key)) {
+            return $channel;
+        }
+        if ($channel['review_state'] === 'suspended') {
             return null;
         }
         if (hash_equals($channel['share_token'], $key)) {
@@ -65,7 +72,7 @@ final class Viewer
                 glob("$ws/bumps/*.json") ?: [],
             )))];
         }
-        $files = 'meta|schedule|guide|catalog|programming|continuity|announcements|bump-schedule|theme';
+        $files = 'meta|schedule|guide|catalog|programming|continuity|announcer|announcements|bump-schedule|theme';
         if (preg_match("#^channels/$id/(?:$files)\\.json$#", $path) === 1
             || preg_match("#^channels/$id/schedule\\.json\\.bak$#", $path) === 1
             || preg_match("#^series/$id/series\\.json$#", $path) === 1

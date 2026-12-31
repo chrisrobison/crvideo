@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web server and the CLI user both write these trees
 
 // channels/announce-gc.php
@@ -179,6 +184,11 @@ function gc_main(array $argv): int
     $hadErrors = false;
 
     foreach ($channelIds as $channelId) {
+        if (preg_match('/^[a-z0-9][a-z0-9_-]{0,99}$/', $channelId) !== 1) {
+            fwrite(STDERR, "Error: invalid channel id \"$channelId\".\n");
+            $hadErrors = true;
+            continue;
+        }
         $channelDir = "$channelsRoot/$channelId";
         if (!is_dir($channelDir)) {
             fwrite(STDERR, "Error: no such channel: $channelDir\n");

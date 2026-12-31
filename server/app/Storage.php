@@ -212,19 +212,29 @@ final class Storage
             return 0;
         }
         $rows = Db::all("SELECT a.*, o.public_id AS org_public_id FROM media_assets a JOIN organizations o ON o.id = a.org_id WHERE a.status = 'uploaded' LIMIT " . max(1, $limit));
+        $inspected = 0;
         foreach ($rows as $asset) {
-            $url = S3::fromConfig()->presign('GET', self::key($asset['org_public_id'], $asset), 900);
-            [$status, $problem, $info] = self::probe($url, $asset['extension']);
-            if ($status === 'ready' && ($flag = self::screen($url)) !== null) {
-                [$status, $problem] = ['quarantined', "Held for human review: $flag"];
+            if (Db::run("UPDATE media_assets SET status = 'inspecting', expires_at = ? WHERE id = ? AND status = 'uploaded'", [time() + 900, $asset['id']])->rowCount() !== 1) {
+                continue;
             }
-            Db::run('UPDATE media_assets SET status = ?, problem = ?, duration = ?, width = ?, height = ?, codecs = ? WHERE id = ?',
-                [$status, $problem, $info['duration'] ?? null, $info['width'] ?? null, $info['height'] ?? null, $info['codecs'] ?? null, $asset['id']]);
-            if ($status === 'ready' && ($info['width'] ?? 0) > 0 && in_array($asset['extension'], ['mp4', 'm4v', 'webm'], true)) {
-                self::thumbnail($asset, $url);
+            $inspected++;
+            try {
+                $url = S3::fromConfig()->presign('GET', self::key($asset['org_public_id'], $asset), 900);
+                [$status, $problem, $info] = self::probe($url, $asset['extension']);
+                if ($status === 'ready' && ($flag = self::screen($url)) !== null) {
+                    [$status, $problem] = ['quarantined', "Held for human review: $flag"];
+                }
+                Db::run('UPDATE media_assets SET status = ?, problem = ?, duration = ?, width = ?, height = ?, codecs = ?, expires_at = NULL WHERE id = ?',
+                    [$status, $problem, $info['duration'] ?? null, $info['width'] ?? null, $info['height'] ?? null, $info['codecs'] ?? null, $asset['id']]);
+                if ($status === 'ready' && ($info['width'] ?? 0) > 0 && in_array($asset['extension'], ['mp4', 'm4v', 'webm'], true)) {
+                    self::thumbnail($asset, $url);
+                }
+            } catch (Throwable $e) {
+                Db::run("UPDATE media_assets SET status = 'uploaded', expires_at = NULL WHERE id = ? AND status = 'inspecting'", [$asset['id']]);
+                throw $e;
             }
         }
-        return count($rows);
+        return $inspected;
     }
 
     /** ffmpeg options that pin the container and forbid following references to
@@ -284,29 +294,37 @@ final class Storage
 
     private static function thumbnail(array $asset, string $url): void
     {
-        $tmp = tempnam(sys_get_temp_dir(), 'thumb') . '.jpg';
-        $run = admin_run_subprocess(array_merge(
-            [(string) (Config::get('CRVIDEO_FFMPEG') ?: 'ffmpeg'), '-v', 'error', '-y', '-ss', '1'],
-            self::inputArgs($url, $asset['extension']),
-            ['-frames:v', '1', '-vf', 'scale=480:-2', $tmp],
-        ));
-        if ($run['exitCode'] === 0 && is_file($tmp) && filesize($tmp) > 0) {
-            $id = bin2hex(random_bytes(16));
-            $thumb = ['public_id' => $id, 'kind' => 'thumbnail', 'extension' => 'jpg'];
-            S3::fromConfig()->put(self::key($asset['org_public_id'], $thumb), (string) file_get_contents($tmp), 'image/jpeg');
-            Db::run("INSERT INTO media_assets (public_id, org_id, parent_id, kind, filename, extension, content_type, declared_bytes, bytes, status, created_at)
-                     VALUES (?, ?, ?, 'thumbnail', 'thumbnail.jpg', 'jpg', 'image/jpeg', ?, ?, 'ready', ?)",
-                [$id, $asset['org_id'], $asset['id'], filesize($tmp), filesize($tmp), time()]);
+        $base = tempnam(sys_get_temp_dir(), 'thumb');
+        $tmp = $base . '.jpg';
+        try {
+            $run = admin_run_subprocess(array_merge(
+                [(string) (Config::get('CRVIDEO_FFMPEG') ?: 'ffmpeg'), '-v', 'error', '-y', '-ss', '1'],
+                self::inputArgs($url, $asset['extension']),
+                ['-frames:v', '1', '-vf', 'scale=480:-2', $tmp],
+            ));
+            if ($run['exitCode'] === 0 && is_file($tmp) && filesize($tmp) > 0) {
+                $id = bin2hex(random_bytes(16));
+                $thumb = ['public_id' => $id, 'kind' => 'thumbnail', 'extension' => 'jpg'];
+                S3::fromConfig()->put(self::key($asset['org_public_id'], $thumb), (string) file_get_contents($tmp), 'image/jpeg');
+                Db::run("INSERT INTO media_assets (public_id, org_id, parent_id, kind, filename, extension, content_type, declared_bytes, bytes, status, created_at)
+                         VALUES (?, ?, ?, 'thumbnail', 'thumbnail.jpg', 'jpg', 'image/jpeg', ?, ?, 'ready', ?)",
+                    [$id, $asset['org_id'], $asset['id'], filesize($tmp), filesize($tmp), time()]);
+            }
+        } finally {
+            @unlink($tmp);
+            if ($base !== false) {
+                @unlink($base);
+            }
         }
-        @unlink($tmp);
     }
 
-    /** Cron: release abandoned reservations. */
+    /** Cron: release abandoned reservations and recover stuck inspections. */
     public static function expire(): int
     {
         if (!S3::configured()) {
             return 0;
         }
+        Db::run("UPDATE media_assets SET status = 'uploaded', expires_at = NULL WHERE status = 'inspecting' AND expires_at < ?", [time()]);
         $rows = Db::all("SELECT a.*, o.public_id AS org_public_id FROM media_assets a JOIN organizations o ON o.id = a.org_id WHERE a.status = 'reserved' AND a.expires_at < ? LIMIT 50", [time()]);
         foreach ($rows as $asset) {
             self::destroy($asset['org_public_id'], $asset);

@@ -28,7 +28,7 @@ foreach (glob(__DIR__ . '/*/meta.json') ?: [] as $file) {
     if (!is_array($meta) || !empty($meta['hidden'])) {
         continue;
     }
-    $channels[] = ['id' => $id] + $meta;
+    $channels[] = ['id' => $id, 'hasEpg' => is_file(dirname($file) . '/epg.json')] + $meta;
 }
 
 // By channel number, then name; channels without a number go last.

@@ -6,14 +6,13 @@
 import { channelAdminApi, bumpAdminApi, explorerAdminApi } from "../../admin-api.js";
 import { CHANNELS_URL, fetchJson, loadAnnouncements, loadBumpSchedule, loadTheme } from "../../../../channels/broadcast.js";
 import { buildScheduleView } from "./explorer-model.js";
+import { mediaUrl as sharedMediaUrl } from "../ui-kit.js";
 
 export const REPO_ROOT = new URL("../../../../", import.meta.url);
 
-/** A repo-relative media path ("media/..." | "channels/...") -> absolute URL, or null if not an approved location. */
+/** A repo-relative media/channel/tenant path -> absolute URL, or null if not an approved location. */
 export function mediaUrl(path) {
-  const clean = String(path || "").replace(/^\/+/, "");
-  if (!/^(?:media|channels)\/[A-Za-z0-9._\-\/]+$/.test(clean) || clean.split("/").includes("..")) return null;
-  return new URL(clean, REPO_ROOT).href;
+  return sharedMediaUrl(path) || null;
 }
 
 function memo(fn) {

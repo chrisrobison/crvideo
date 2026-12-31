@@ -74,6 +74,9 @@ final class Complaints
         if ($status === 'restored' && $key !== null) {
             Moderation::unblock($key, (int) $reviewer['id']);
         }
+        if ($status === 'restored') {
+            Db::run('DELETE FROM complaint_strikes WHERE complaint_id = ?', [$id]);
+        }
         self::record($id, (int) $reviewer['id'], $status, $note);
 
         // Tell every broadcaster using the media, and apply the repeat-infringer rule.
@@ -87,6 +90,7 @@ final class Complaints
                     "Report reference {$c['public_id']}.\n\n$note\n\nYou can respond from your account page.");
             }
             if ($status === 'actioned' && $c['type'] === 'copyright') {
+                Db::run('INSERT IGNORE INTO complaint_strikes (complaint_id, org_id) VALUES (?, ?)', [$id, (int) $orgId]);
                 if ($c['org_id'] === null) {
                     Db::run('UPDATE complaints SET org_id = ? WHERE id = ? AND org_id IS NULL', [$orgId, $id]);
                 }
@@ -98,7 +102,7 @@ final class Complaints
     private static function enforceRepeatLimit(int $orgId, int $actorId): void
     {
         $limit = max(1, (int) (Config::get('CRVIDEO_REPEAT_INFRINGER_LIMIT') ?? 3));
-        $strikes = (int) Db::one("SELECT COUNT(*) AS n FROM complaints WHERE org_id = ? AND type = 'copyright' AND status = 'actioned'", [$orgId])['n'];
+        $strikes = (int) Db::one('SELECT COUNT(DISTINCT complaint_id) AS n FROM complaint_strikes WHERE org_id = ?', [$orgId])['n'];
         if ($strikes >= $limit && Db::run("UPDATE channels SET review_state = 'suspended' WHERE org_id = ? AND review_state <> 'suspended'", [$orgId])->rowCount() > 0) {
             Audit::log('org.repeat_infringer', $actorId, $orgId, "strikes:$strikes");
             self::notify($orgId, 'CURTV: channels suspended', 'Your channels are suspended because of repeated copyright removals.');

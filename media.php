@@ -31,10 +31,31 @@ try {
         }
     } else {
         $channel = Viewer::resolve($key, $user);
-        // Only files this channel has on its schedule.
-        $schedule = $channel === null ? null : Viewer::file($channel, 'channels/c/schedule.json');
-        if ($schedule !== null && str_contains((string) json_encode($schedule), $asset)) {
-            $url = Storage::deliveryUrl((int) $channel['org_id'], $channel['org_public_id'], $asset);
+        if ($channel !== null) {
+            if ((int) ($channel['assets_indexed'] ?? 0) === 0) {
+                $ws = Orgs::workspace($channel['org_public_id']);
+                $rawPath = "$ws/channels/{$channel['slug']}/schedule.json";
+                $rawSchedule = is_file($rawPath) ? json_decode((string) file_get_contents($rawPath), true) : null;
+                Studio::syncChannelAssets((int) $channel['id'], is_array($rawSchedule) ? $rawSchedule : []);
+            }
+            $inSchedule = Db::one('SELECT 1 FROM channel_assets WHERE channel_id = ? AND asset_public_id = ?', [$channel['id'], $asset]) !== null;
+            $allowed = $inSchedule && !Moderation::isBlocked("asset:$asset");
+            if ($allowed) {
+                $meta = Db::one('SELECT etag, bytes FROM media_assets WHERE public_id = ? AND org_id = ?', [$asset, $channel['org_id']]);
+                if ($meta !== null && ($meta['etag'] ?? null) !== null && Moderation::isBlocked("file:{$meta['etag']}:{$meta['bytes']}")) {
+                    $allowed = false;
+                }
+            }
+            if ($allowed && $channel['visibility'] === 'public') {
+                $item = Db::one(
+                    "SELECT state FROM content_items WHERE org_id = ? AND key_hash = ?",
+                    [$channel['org_id'], hash('sha256', "asset:$asset")],
+                );
+                $allowed = ($item['state'] ?? null) === 'approved';
+            }
+            if ($allowed) {
+                $url = Storage::deliveryUrl((int) $channel['org_id'], $channel['org_public_id'], $asset);
+            }
         }
     }
     if ($url === null) {

@@ -72,18 +72,53 @@ export function swatchStyle(key) {
   return `background:var(--sw-${n}-bg);border-color:var(--sw-${n}-bd);color:var(--sw-${n}-fg)`;
 }
 
+/** Allow only http:/https: absolute URLs in href/src/iframe/window.open sinks. */
+export function safeHttpUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!/^https?:\/\//i.test(s)) return "";
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Strict CSS color validator for inline style properties. */
+export function isSafeCssColor(c) {
+  const s = String(c || "").trim();
+  return /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)
+    || /^(?:rgb|hsl)a?\(\s*[\d.%\s,/+-]+\)$/i.test(s)
+    || /^[a-z]{3,20}$/i.test(s);
+}
+
+export function safeCssColor(c, fallback = "") {
+  return isSafeCssColor(c) ? String(c).trim() : fallback;
+}
+
+const REPO_ROOT = new URL("../../../", import.meta.url);
+
+/** Repo-relative media/channel/tenant path -> absolute URL, or "" if rejected. */
+export function mediaUrl(path) {
+  const clean = String(path || "").replace(/^\/+/, "");
+  if (!clean || clean.split("/").includes("..")) return "";
+  if (!/^(?:media|channels|bumps|view\.php)\/[A-Za-z0-9._\-\/]+$/.test(clean)) return "";
+  return new URL(clean, REPO_ROOT).href;
+}
+
 /** Thumbnail URL for a catalog/schedule episode id like `yt-<videoId>`, if derivable. */
 export function episodeThumb(ep) {
   if (!ep) return "";
-  if (ep.thumbnail_url) return ep.thumbnail_url;
+  if (ep.thumbnail_url) return safeHttpUrl(ep.thumbnail_url);
   const id = String(ep.video_id || ep.source?.video_id || (String(ep.id || "").startsWith("yt-") ? String(ep.id).slice(3) : ""));
   return id ? `https://i.ytimg.com/vi/${encodeURIComponent(id)}/mqdefault.jpg` : "";
 }
 
-/** A rounded thumbnail <img>, or a neutral placeholder when there is no URL. */
+/** A rounded thumbnail <img>, or a neutral placeholder when there is no safe URL. */
 export function thumbHtml(url, cls = "thumb") {
-  return url
-    ? `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`
+  const safe = safeHttpUrl(url);
+  return safe
+    ? `<img class="${cls}" src="${escapeHtml(safe)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
     : `<div class="${cls} ph"></div>`;
 }
 
@@ -200,15 +235,37 @@ export const uiKitCSS = `
   }
 `;
 
+const WIRED_DOC_ROOTS = new WeakSet();
+const WIRED_MENUS = new WeakSet();
+const WIRED_IMG_ROOTS = new WeakSet();
+
 /** Wire `.menu` popovers inside `root`: click the first child to toggle, click elsewhere to close. */
 export function wireMenus(root, signal) {
   root.querySelectorAll(".menu").forEach((m) => {
-    m.firstElementChild.addEventListener("click", (e) => {
+    if (WIRED_MENUS.has(m)) return;
+    WIRED_MENUS.add(m);
+    m.firstElementChild?.addEventListener("click", (e) => {
       e.stopPropagation();
       const open = !m.classList.contains("open");
       root.querySelectorAll(".menu.open").forEach((o) => o.classList.remove("open"));
       m.classList.toggle("open", open);
     });
   });
-  document.addEventListener("click", () => root.querySelectorAll(".menu.open").forEach((o) => o.classList.remove("open")), { signal });
+  if (!WIRED_DOC_ROOTS.has(root)) {
+    WIRED_DOC_ROOTS.add(root);
+    document.addEventListener("click", () => root.querySelectorAll(".menu.open").forEach((o) => o.classList.remove("open")), { signal });
+    signal?.addEventListener("abort", () => WIRED_DOC_ROOTS.delete(root), { once: true });
+  }
+}
+
+/** Hide broken `.thumb` images via a single capture-phase error listener (no inline onerror). */
+export function wireImgFallback(root) {
+  if (!root || WIRED_IMG_ROOTS.has(root)) return;
+  WIRED_IMG_ROOTS.add(root);
+  root.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t?.tagName === "IMG" && t.classList?.contains("thumb")) {
+      t.style.visibility = "hidden";
+    }
+  }, true);
 }

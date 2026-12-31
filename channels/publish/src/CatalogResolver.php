@@ -114,6 +114,20 @@ final class CatalogResolver
         if ($resolved !== $root && !str_starts_with($resolved, $root . '/')) {
             return ['error' => "reference escapes the allowed root: \"$ref\""];
         }
+        if (file_exists($resolved) || is_link($resolved)) {
+            // Allow the top-level $root/series symlink created by preview workspaces,
+            // while still blocking any symlink inside it (or elsewhere) that escapes.
+            $seriesBase = $root . '/series';
+            $anchor = str_starts_with($resolved, $seriesBase . '/') && is_link($seriesBase)
+                ? $seriesBase
+                : $root;
+            $realAnchor = realpath($anchor);
+            $realTarget = realpath($resolved);
+            if ($realAnchor === false || $realTarget === false
+                || ($realTarget !== $realAnchor && !str_starts_with($realTarget, $realAnchor . DIRECTORY_SEPARATOR))) {
+                return ['error' => "reference resolves outside the allowed root: \"$ref\""];
+            }
+        }
         return ['path' => $resolved];
     }
 

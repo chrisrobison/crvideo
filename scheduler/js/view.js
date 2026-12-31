@@ -26,17 +26,22 @@ export const VIEWS = ["schedule", "guide", "legacy-schedule", "series", "program
 
 const hasWindow = typeof window !== "undefined" && typeof history !== "undefined";
 
-/** The view named by a query string, or "schedule" if absent/unknown. */
+function defaultViewForOrg(org) {
+  return /^[0-9a-f]{32}$/.test(org || "") ? "programming" : "schedule";
+}
+
+/** The view named by a query string, defaulting to "programming" in Studio (?org=) mode or "schedule" otherwise. */
 export function viewFromSearch(search) {
-  const v = new URLSearchParams(String(search || "").replace(/^\?/, "")).get("view");
-  return VIEWS.includes(v) ? v : "schedule";
+  const p = new URLSearchParams(String(search || "").replace(/^\?/, ""));
+  const v = p.get("view");
+  return VIEWS.includes(v) ? v : defaultViewForOrg(p.get("org"));
 }
 
 /** The URL (path + query + hash) that represents `view`, derived from `href`. */
 export function urlForView(view, href) {
   const u = new URL(href, "http://x.invalid/");
   const org = u.searchParams.get("org"); // a broadcaster's Studio stays scoped across views
-  if (view === "schedule") u.search = "";
+  if (view === defaultViewForOrg(org)) u.search = "";
   else if (view === "explorer" && viewFromSearch(u.search) === "explorer") { /* keep Explorer's own params */ }
   else u.search = `?view=${view}`;
   if (org && !u.searchParams.has("org")) u.searchParams.set("org", org);

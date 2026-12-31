@@ -2,6 +2,11 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web server and the CLI user both write these trees
 
 // channels/announce.php
@@ -28,6 +33,7 @@ umask(0002); // new files 664 / dirs 775 (dirs are setgid www-data): the web ser
 //   --scripts-only         Write/cache scripts; never call the TTS provider
 //   --audio-only           Synthesize audio for an already-cached script only
 //   --sync                 Run writer+TTS synchronously, right here (no job queue)
+//   --max-enqueue=N        Stop after enqueueing N new jobs per channel
 //   --dry-run              Show what would be generated/reused; write nothing
 //   --verbose              Print per-transition detail
 //   --channels-root=PATH   Directory containing channel folders (tests)
@@ -83,6 +89,7 @@ function announce_usage(): string
       --scripts-only         Write/cache scripts; never call the TTS provider
       --audio-only           Synthesize audio for an already-cached script only
       --sync                 Run writer+TTS synchronously, right here (no queue)
+      --max-enqueue=N        Stop after enqueueing N new jobs per channel
       --dry-run              Show what would happen; write nothing
       --verbose              Print per-transition detail
       --channels-root=PATH   Directory containing channel folders (tests)
@@ -185,6 +192,15 @@ function announce_main(array $argv): int
     $scriptsOnly = !empty($opt['scripts-only']);
     $audioOnly = !empty($opt['audio-only']);
     $voiceOverride = isset($opt['voice']) ? (string) $opt['voice'] : null;
+    $maxEnqueue = null;
+    if (isset($opt['max-enqueue'])) {
+        if (!is_string($opt['max-enqueue']) || !preg_match('/^\d+$/', $opt['max-enqueue'])) {
+            fwrite(STDERR, "Error: --max-enqueue must be a non-negative integer.\n");
+            return 1;
+        }
+        $maxEnqueue = (int) $opt['max-enqueue'];
+    }
+    $isFiltered = $fromTs !== null || $toTs !== null || isset($opt['transition']);
 
     $exitCode = 0;
 
@@ -230,16 +246,7 @@ function announce_main(array $argv): int
 
         if ($dryRun) {
             foreach ($contexts as $context) {
-                $scriptHash = ContentHash::scriptHash([
-                    'type' => $context['type'], 'channelId' => $channelId, 'transitionId' => $context['transitionId'],
-                    'fromProgramId' => $context['fromProgramId'] ?? null, 'toProgramId' => $context['toProgramId'] ?? null,
-                    'toEpisodeId' => $context['toEpisodeId'] ?? null, 'currentBlock' => $context['currentBlock'] ?? null,
-                    'nextBlock' => $context['nextBlock'] ?? null, 'seriesInfo' => $context['seriesInfo'] ?? null,
-                    'episodeInfo' => $context['episodeInfo'] ?? null, 'isConsecutiveSameSeries' => $context['isConsecutiveSameSeries'] ?? false,
-                    'style' => $config['style'] ?? null, 'tone' => $config['tone'] ?? null, 'targetDuration' => $config['targetDuration'] ?? null,
-                    'wordsPerSecond' => $config['wordsPerSecond'] ?? null, 'writerProvider' => $config['writer']['provider'] ?? null,
-                    'writerModel' => $config['writer']['model'] ?? null,
-                ]);
+                $scriptHash = $pipeline->scriptHashFor($channelId, $context, $config);
                 $cached = ScriptCache::get("$channelsRoot/$channelId", $scriptHash);
                 $willReuse = $cached !== null;
                 $label = $context['nextBlock']['title'] ?? ($context['type'] === 'channel_id' ? '(station id)' : '(no upcoming program)');
@@ -255,7 +262,7 @@ function announce_main(array $argv): int
         }
 
         if (!$sync) {
-            $result = $pipeline->enqueueContexts($channelId, $contexts, $config);
+            $result = $pipeline->enqueueContexts($channelId, $contexts, $config, !$isFiltered, $maxEnqueue);
             echo "[$channelId] enqueued={$result['enqueued']} reused={$result['reused']} (run announce-worker.php to process the queue)\n";
             continue;
         }
@@ -282,16 +289,7 @@ function announce_main(array $argv): int
         $ok = 0;
         $failed = 0;
         foreach ($contexts as $context) {
-            $scriptHash = ContentHash::scriptHash([
-                'type' => $context['type'], 'channelId' => $channelId, 'transitionId' => $context['transitionId'],
-                'fromProgramId' => $context['fromProgramId'] ?? null, 'toProgramId' => $context['toProgramId'] ?? null,
-                'toEpisodeId' => $context['toEpisodeId'] ?? null, 'currentBlock' => $context['currentBlock'] ?? null,
-                'nextBlock' => $context['nextBlock'] ?? null, 'seriesInfo' => $context['seriesInfo'] ?? null,
-                'episodeInfo' => $context['episodeInfo'] ?? null, 'isConsecutiveSameSeries' => $context['isConsecutiveSameSeries'] ?? false,
-                'style' => $config['style'] ?? null, 'tone' => $config['tone'] ?? null, 'targetDuration' => $config['targetDuration'] ?? null,
-                'wordsPerSecond' => $config['wordsPerSecond'] ?? null, 'writerProvider' => $config['writer']['provider'] ?? null,
-                'writerModel' => $config['writer']['model'] ?? null,
-            ]);
+            $scriptHash = $pipeline->scriptHashFor($channelId, $context, $config);
             $payload = ['channelId' => $channelId, 'context' => $context, 'config' => $config, 'scriptHash' => $scriptHash];
             $result = $pipeline->runJob(
                 $scriptHash, $payload, $primaryWriter, $fallbackWriter, $tts, $audioProcessor,

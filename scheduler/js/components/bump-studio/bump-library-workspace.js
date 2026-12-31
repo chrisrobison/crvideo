@@ -17,6 +17,7 @@ import { escapeHtml, toast } from "../../utils.js";
 import { studioStore as store, changeOf } from "./bump-studio-store.js";
 import { TOPICS, publish, subscribe } from "../../../../js/bus.js";
 import { studioCSS, icons, makeThumb, mediaUrl } from "./studio-ui.js";
+import { safeCssColor } from "../ui-kit.js";
 import {
   fileLabel, bumpDuration, effectiveDuration, findAnnouncement, announcementTypeLabel, STYLE_DEFAULTS,
 } from "./bump-model.js";
@@ -454,7 +455,8 @@ class BumpLibraryWorkspace extends HTMLElement {
   _bgHtml(b) {
     const bg = b.background || {};
     if (bg.type === "color" || !bg.url) {
-      return `<div class="bg">${ICON.palette}<div><div class="fn"><span class="chip-sw" style="background:${escapeHtml(bg.color || "#14213d")}"></span>${escapeHtml(bg.color || "#14213d")}</div><div class="sub">Solid color</div></div></div>`;
+      const col = safeCssColor(bg.color, "#14213d");
+      return `<div class="bg">${ICON.palette}<div><div class="fn"><span class="chip-sw" style="background:${escapeHtml(col)}"></span>${escapeHtml(bg.color || "#14213d")}</div><div class="sub">Solid color</div></div></div>`;
     }
     const d = this._bgDur.get(bg.url);
     return `<div class="bg">${bg.type === "image" ? icons.image : icons.film}<div>
@@ -620,12 +622,14 @@ class BumpLibraryWorkspace extends HTMLElement {
     }
     this._renderHud();
     const bg = b.background || {};
+    const bgCol = safeCssColor(bg.color, "#14213d");
     const bgText = bg.type === "color" || !bg.url
-      ? `<span class="chip-sw" style="background:${escapeHtml(bg.color || "#14213d")}"></span>Solid color ${escapeHtml(bg.color || "")}`
+      ? `<span class="chip-sw" style="background:${escapeHtml(bgCol)}"></span>Solid color ${escapeHtml(bg.color || "")}`
       : `${escapeHtml(ext(bg.url))} (${bg.type}${bg.type === "video" ? `<span data-bgdur="${escapeHtml(bg.url)}">${this._bgDur.get(bg.url) ? ` • ${mmss(this._bgDur.get(bg.url))}` : ""}</span>` : ""})`;
     const layers = b.audio || [];
     const own = bumpDuration(b);
     const accent = b.style?.accent;
+    const accentCol = safeCssColor(accent || STYLE_DEFAULTS.accent, STYLE_DEFAULTS.accent);
     const up = b.upcoming || {};
     body.innerHTML = `
       ${b.description ? `<p class="desc-block">${escapeHtml(b.description)}</p>` : ""}
@@ -635,14 +639,15 @@ class BumpLibraryWorkspace extends HTMLElement {
         ${icons.music}<dt>Audio layers</dt><dd>${layers.length ? `${layers.length} (${layers.map((l) => escapeHtml(ext(l.url))).join(", ")})` : `<span class="faint">None</span>`}</dd>
         ${icons.mic}<dt>Announcement</dt><dd>${this._annHtml(b, { compact: true })}</dd>
         ${icons.text}<dt>Text overlay</dt><dd>${up.count > 0 ? `${escapeHtml(up.label || "Coming Up")} <span class="faint">· ${up.count} show${up.count === 1 ? "" : "s"}</span>` : `<span class="faint">Off</span>`}</dd>
-        ${ICON.palette}<dt>Accent color</dt><dd><span class="chip-sw" style="background:${escapeHtml(accent || STYLE_DEFAULTS.accent)}"></span>${escapeHtml((accent || STYLE_DEFAULTS.accent).toUpperCase())}${accent ? "" : ` <span class="faint">(default)</span>`}</dd>
+        ${ICON.palette}<dt>Accent color</dt><dd><span class="chip-sw" style="background:${escapeHtml(accentCol)}"></span>${escapeHtml((accent || STYLE_DEFAULTS.accent).toUpperCase())}${accent ? "" : ` <span class="faint">(default)</span>`}</dd>
       </dl>
       <button class="open primary" style="width:100%; margin-top:12px">${ICON.open}<span>Open in Compose</span></button>`;
     body.querySelector(".open").addEventListener("click", () => publish(TOPICS.STUDIO_COMPOSE_OPEN, { id: b.id }));
     const refs = store.referencesTo(b.id);
     used.innerHTML = `<h3>Used by channels (${refs.length})</h3>${refs.length ? `<ul>${refs.map((c) => {
       const meta = store.state.schedules.find((s) => s.id === c.id) || {};
-      const lg = meta.logo ? `<span class="lg"><img src="${escapeHtml(mediaUrl(meta.logo))}" alt=""></span>` : `<span class="lg" style="background:${escapeHtml(meta.accent || "var(--panel-3)")}">${escapeHtml(channelInitials(c.name))}</span>`;
+      const logoUrl = meta.logo ? mediaUrl(meta.logo) : "";
+      const lg = logoUrl ? `<span class="lg"><img src="${escapeHtml(logoUrl)}" alt=""></span>` : `<span class="lg" style="background:${escapeHtml(safeCssColor(meta.accent, "var(--panel-3)"))}">${escapeHtml(channelInitials(c.name))}</span>`;
       const rules = c.rules.map((r) => `${RECURRENCE_LABELS[r.every] || r.every} ${formatOffset(r.every, r.offsetSeconds).short}`).join("; ");
       return `<li><button data-ch="${escapeHtml(c.id)}" title="Show ${escapeHtml(c.name)}'s schedule">${lg}<span><span class="cn">${escapeHtml(c.name)}</span><span class="cr" style="display:block">${escapeHtml(rules)}</span></span>
         <span class="st ${c.enabled ? "active" : "off"}">${c.enabled ? "Active" : "Disabled"}</span></button></li>`;

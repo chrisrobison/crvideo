@@ -1,5 +1,5 @@
 import { store } from "../store.js";
-import { SCHEDULER_CHANGE_TOPICS, subscribe } from "../../../js/bus.js";
+import { TOPICS, SCHEDULER_CHANGE_TOPICS, subscribe } from "../../../js/bus.js";
 import { baseComponentCSS, escapeHtml } from "../utils.js";
 
 const BAR_COUNT = 22;
@@ -28,6 +28,8 @@ class CfProgramMonitor extends HTMLElement {
     this._levelL = 0;
     this._levelR = 0;
     this._lastBlockId = null;
+    this._meterLoop = 0;
+    this._viewerLoop = 0;
   }
 
   connectedCallback() {
@@ -38,18 +40,33 @@ class CfProgramMonitor extends HTMLElement {
         const stage = this.shadowRoot.querySelector(".stage");
         if (stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
       });
-      this._meterLoop = setInterval(() => this._tickMeters(), 160);
-      this._viewerLoop = setInterval(() => this._tickViewers(), 2500);
     }
     this._subs = new AbortController();
-    subscribe(SCHEDULER_CHANGE_TOPICS, () => this._renderScreen(), { signal: this._subs.signal });
+    const signal = this._subs.signal;
+    subscribe(SCHEDULER_CHANGE_TOPICS, () => this._renderScreen(), { signal });
+    subscribe(TOPICS.APP_VIEW_STATE, ({ data }) => this._syncTimers(data?.view), { retained: true, signal });
     this._renderScreen();
   }
 
   disconnectedCallback() {
     this._subs?.abort();
+    this._stopTimers();
+  }
+
+  _syncTimers(view) {
+    if (view === "legacy-schedule") {
+      if (!this._meterLoop) this._meterLoop = setInterval(() => this._tickMeters(), 160);
+      if (!this._viewerLoop) this._viewerLoop = setInterval(() => this._tickViewers(), 2500);
+    } else {
+      this._stopTimers();
+    }
+  }
+
+  _stopTimers() {
     clearInterval(this._meterLoop);
     clearInterval(this._viewerLoop);
+    this._meterLoop = 0;
+    this._viewerLoop = 0;
   }
 
   _isLiveish() {
@@ -180,7 +197,7 @@ class CfProgramMonitor extends HTMLElement {
       this._video.src = b.url;
       this._video.play().catch(() => {});
     } else if (mode === "sync") {
-      stage.innerHTML = `<iframe class="sync-frame" src="../sync-player.html" allow="autoplay" title="Live preview"></iframe>`;
+      stage.innerHTML = `<iframe class="sync-frame" src="../legacy/sync-player.html" allow="autoplay" title="Live preview"></iframe>`;
       this._video = null;
     } else {
       const icon = b.type === "live" ? "🔴" : b.type === "graphic" ? "🎛️" : "🎬";

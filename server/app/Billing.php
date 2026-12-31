@@ -151,7 +151,8 @@ final class Billing
         $variation = self::variation($plan);
         $kind = self::kindOf($plan);
         $b = self::row((int) $org['id'], $kind);
-        if (in_array($b['subscription_status'], ['ACTIVE', 'PENDING', 'PAUSED'], true) && $b['cancel_date'] === null) {
+        $pausedPastPaid = $b['subscription_status'] === 'PAUSED' && ($b['charged_through'] === null || $b['charged_through'] < gmdate('Y-m-d'));
+        if (in_array($b['subscription_status'], ['ACTIVE', 'PENDING', 'PAUSED'], true) && $b['cancel_date'] === null && !$pausedPastPaid) {
             throw new ApiError('You already have a subscription; change its plan instead.', 409);
         }
         RateLimit::hit('checkout:' . $org['id'], 20, 3600);
@@ -329,8 +330,8 @@ final class Billing
                 [$sub, $customer, $orderId],
             ), 'org_id');
             if ($orgs === [] && $customer !== null) {
-                // subscription.created can arrive before the payment event: resolve recent checkouts.
-                foreach (Db::all('SELECT DISTINCT org_id FROM billing_checkouts WHERE created_at > ? LIMIT 20', [time() - 86400]) as $row) {
+                // subscription.created can arrive before the payment event: resolve a bounded batch of recent checkouts.
+                foreach (Db::all('SELECT DISTINCT org_id FROM billing_checkouts WHERE created_at > ? ORDER BY org_id DESC LIMIT 5', [time() - 86400]) as $row) {
                     if (self::payer((int) $row['org_id']) === $customer) {
                         $orgs[] = $row['org_id'];
                     }
@@ -357,9 +358,11 @@ final class Billing
                 [time() - 7 * 86400, time() - 3600],
             );
             foreach ($stale as $row) {
-                self::row((int) $row['id']);
-                Db::run('UPDATE org_billing SET synced_at = ? WHERE org_id = ?', [time(), $row['id']]);
-                self::sync((int) $row['id']);
+                $orgId = (int) $row['id'];
+                self::row($orgId, 'plan');
+                self::row($orgId, 'storage');
+                Db::run('UPDATE org_billing SET synced_at = ? WHERE org_id = ?', [time(), $orgId]);
+                self::sync($orgId);
                 $n++;
             }
         }

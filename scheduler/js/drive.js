@@ -43,10 +43,18 @@ function loadGis() {
     s.async = true;
     s.defer = true;
     s.onload = resolve;
-    s.onerror = () => reject(new Error("Could not load Google Identity Services (offline / blocked?)"));
+    s.onerror = () => {
+      s.remove();
+      gisLoadPromise = null;
+      reject(new Error("Could not load Google Identity Services (offline / blocked?)"));
+    };
     document.head.appendChild(s);
   });
   return gisLoadPromise;
+}
+
+function escapeDriveQueryValue(value) {
+  return String(value ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
 export const isConfigured = () => !!GOOGLE_CLIENT_ID;
@@ -119,7 +127,8 @@ export function driveTypeFor(mimeType) {
 
 /** List the direct children of a folder ("root" = My Drive). */
 export async function listFolder(folderId = "root") {
-  const q = encodeURIComponent(`'${folderId}' in parents and trashed = false`);
+  const safeFolder = escapeDriveQueryValue(folderId);
+  const q = encodeURIComponent(`'${safeFolder}' in parents and trashed = false`);
   const fields = encodeURIComponent(
     "files(id,name,mimeType,size,videoMediaMetadata,thumbnailLink,modifiedTime)");
   const res = await api(`files?q=${q}&fields=${fields}&orderBy=folder,name&pageSize=200`);
@@ -129,7 +138,7 @@ export async function listFolder(folderId = "root") {
 
 /** Look up a single file/folder's metadata by ID (e.g. to resolve a pasted folder's name). */
 export async function getFileMeta(fileId, fields = "id,name,mimeType") {
-  const res = await api(`files/${fileId}?fields=${encodeURIComponent(fields)}`);
+  const res = await api(`files/${encodeURIComponent(fileId)}?fields=${encodeURIComponent(fields)}`);
   return res.json();
 }
 
@@ -149,7 +158,7 @@ export function parseFolderId(input) {
 
 /** A streamable URL usable directly as a <video>/<audio> src (supports range/seek). */
 export function streamUrl(fileId) {
-  return `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&access_token=${encodeURIComponent(accessToken)}`;
+  return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&access_token=${encodeURIComponent(accessToken)}`;
 }
 
 /** Bump a Drive thumbnailLink's baked-in size (…=s220) up a bit for sharper previews. */
@@ -176,15 +185,16 @@ export async function fetchThumbnailObjectUrl(thumbnailLink) {
 }
 
 export async function findFileByName(folderId, name) {
-  const safeName = name.replace(/'/g, "\\'");
-  const q = encodeURIComponent(`'${folderId}' in parents and name = '${safeName}' and trashed = false`);
+  const safeFolder = escapeDriveQueryValue(folderId);
+  const safeName = escapeDriveQueryValue(name);
+  const q = encodeURIComponent(`'${safeFolder}' in parents and name = '${safeName}' and trashed = false`);
   const res = await api(`files?q=${q}&fields=files(id,name)`);
   const data = await res.json();
   return data.files?.[0] || null;
 }
 
 export async function readJsonFile(fileId) {
-  const res = await api(`files/${fileId}?alt=media`);
+  const res = await api(`files/${encodeURIComponent(fileId)}?alt=media`);
   return res.json();
 }
 
@@ -197,7 +207,7 @@ export async function writeJsonFile(folderId, name, obj) {
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
     `--${boundary}\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(obj, null, 2)}\r\n--${boundary}--`;
   const url = existing
-    ? `https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=multipart`
+    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.id)}?uploadType=multipart`
     : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart`;
   const res = await fetch(url, {
     method: existing ? "PATCH" : "POST",

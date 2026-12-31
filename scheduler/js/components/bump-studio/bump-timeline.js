@@ -18,6 +18,7 @@ import { escapeHtml, toast } from "../../utils.js";
 import { studioStore as store, changeOf, PLAYBACK_CHANGE } from "./bump-studio-store.js";
 import { TOPICS, subscribe } from "../../../../js/bus.js";
 import { studioCSS, icons, rafThrottle, mediaUrl } from "./studio-ui.js";
+import { safeCssColor } from "../ui-kit.js";
 import { audioPeaks, waveformUrl, filmstrip } from "./media-peaks.js";
 import {
   effectiveDuration, bumpTiming, ensureDuration, fileLabel, findAnnouncement, announcementTypeLabel,
@@ -231,7 +232,10 @@ class BumpTimeline extends HTMLElement {
     if (this._visuals.has(key)) return this._visuals.get(key);
     this._visuals.set(key, null);
     const job = kind === "strip"
-      ? filmstrip(path).then((r) => `url('${r.url}')`)
+      ? filmstrip(path).then((r) => {
+        const safe = String(r?.url || "").replace(/['"\\()]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+        return /^(?:blob:|data:image\/|https?:\/\/)/i.test(safe) ? `url('${safe}')` : "";
+      })
       : audioPeaks(path).then((p) => waveformUrl(p, kind === "wave-voice" ? "rgba(237,224,255,.8)" : "rgba(220,255,230,.8)"));
     job.then((css) => { this._visuals.set(key, css); if (!this._drag) this._render(); }).catch(() => {});
     return null;
@@ -317,7 +321,7 @@ class BumpTimeline extends HTMLElement {
   }
 
   _clipHtml(c, tr, D) {
-    const style = [`--c:${c.color}`];
+    const style = [`--c:${safeCssColor(c.color, "#14213d")}`];
     let cls = `clip ${c.kind}`;
     let extra = "";
     let attrs = `data-layer="${tr.layer}"`;
@@ -332,7 +336,11 @@ class BumpTimeline extends HTMLElement {
       extra = `<span class="kind" title="Loops every ${periodPct ? c.period.toFixed(1) + "s" : "…"}">↻ ${periodPct ? c.period.toFixed(1) + "s" : "loop"}</span>`;
     } else if (c.kind === "still") {
       style.push("left:0", "width:100%");
-      if (c.image) style.push(`background-image:url('${encodeURI(mediaUrl(c.image)).replace(/'/g, "%27")}')`, "background-size:auto 100%", "background-repeat:repeat-x");
+      const imgUrl = c.image ? mediaUrl(c.image) : "";
+      if (imgUrl) {
+        const safe = encodeURI(imgUrl).replace(/['"()]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+        style.push(`background-image:url('${safe}')`, "background-size:auto 100%", "background-repeat:repeat-x");
+      }
       extra = `<span class="kind">still</span>`;
     } else if (c.kind === "oneshot") {
       const known = Number.isFinite(c.len) && c.len > 0;

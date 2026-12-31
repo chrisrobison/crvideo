@@ -3,6 +3,7 @@
 // airings come from each carrying channel's own programming + published schedule.
 
 import * as M from "./explorer-model.js";
+import { safeHttpUrl } from "../ui-kit.js";
 import { esc, thumb, pill, kv, section, emptyNote, btn, icons, fmtDateTime, fmtDuration, notRecorded, plural, titleCase, EDITORIAL_TONE, RIGHTS_LABEL, RIGHTS_TONE } from "./explorer-ui.js";
 
 export function recurrenceText(rec) {
@@ -43,13 +44,14 @@ export function renderSeries(store) {
     </div>
     ${(detail?.description || row.description) ? `<p class="desc">${esc(detail?.description || row.description)}</p>` : `<p class="desc">${notRecorded}</p>`}`;
 
+  const safeChannelUrl = safeHttpUrl(detail?.source?.channel_url);
   const meta = section("Metadata", `
     ${kv("Creator", row.creator ? esc(row.creator) : notRecorded)}
     ${kv("Year", row.year ? esc(row.year) : notRecorded)}
     ${kv("Episodes", `${row.episode_count}${eps ? "" : ""}`)}
     ${kv("Editorial status", editorial)}
     ${kv("Rights", eps ? rights : `<span class="faint">Loading…</span>`)}
-    ${kv("Source / platform", detail ? `${esc(titleCase(detail.source?.provider || "unknown"))}${detail.source?.channel_url ? ` · <a href="${esc(detail.source.channel_url)}" target="_blank" rel="noopener noreferrer">source channel ↗</a>` : ""}` : esc(titleCase(row.source_provider || "unknown")))}
+    ${kv("Source / platform", detail ? `${esc(titleCase(detail.source?.provider || "unknown"))}${safeChannelUrl ? ` · <a href="${esc(safeChannelUrl)}" target="_blank" rel="noopener noreferrer">source channel ↗</a>` : ""}` : esc(titleCase(row.source_provider || "unknown")))}
     ${kv("Category / tags", `<span class="faint">Not recorded — series.json has no category or tag fields.</span>`)}
   `);
 

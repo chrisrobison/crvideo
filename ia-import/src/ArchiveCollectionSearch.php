@@ -139,14 +139,20 @@ final class ArchiveCollectionSearch
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => $timeoutSeconds,
                 CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_MAXREDIRS => 3,
                 CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
                 CURLOPT_HTTPHEADER => ['Accept: application/json'],
                 CURLOPT_USERAGENT => 'curtv-ia-series-import/1.0',
             ]);
             $body = curl_exec($ch);
             $error = curl_error($ch);
             $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            $effectiveUrl = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
             curl_close($ch);
+            if ($effectiveUrl !== '' && !$this->isAllowedUrl($effectiveUrl)) {
+                return ['status' => 0, 'body' => null, 'error' => 'redirected outside archive.org'];
+            }
             return ['status' => $status, 'body' => $body === false ? null : $body, 'error' => $error !== '' ? $error : null];
         };
     }

@@ -26,7 +26,7 @@ final class Channels
     {
         $org = Orgs::authorize($user, $body['org_id'] ?? null, 'channel.create');
         $name = Input::string($body, 'name', 100);
-        return Db::transaction(static function () use ($user, $org, $name) {
+        [$publicId, $slug] = Db::transaction(static function () use ($org, $name): array {
             // Row lock: concurrent requests cannot both pass the limit check.
             $locked = Db::one('SELECT plan FROM organizations WHERE id = ? FOR UPDATE', [$org['id']]);
             $count = (int) Db::one('SELECT COUNT(*) n FROM channels WHERE org_id = ? FOR UPDATE', [$org['id']])['n'];
@@ -39,13 +39,20 @@ final class Channels
                 'INSERT INTO channels (public_id, org_id, slug, name, share_token) VALUES (?, ?, ?, ?, ?)',
                 [$publicId, $org['id'], $slug, $name, bin2hex(random_bytes(16))],
             );
+            return [$publicId, $slug];
+        });
+        // Initialize workspace files outside the DB transaction so we never hold flock inside a MySQL tx.
+        try {
             Orgs::withLock($org['public_id'], static function (string $ws) use ($slug, $name): void {
                 admin_atomic_write_json("$ws/channels/$slug/meta.json", ['name' => $name, 'anchor' => gmdate('Y-m-d\TH:i:sP')]);
                 admin_atomic_write_json("$ws/channels/$slug/catalog.json", ['schema_version' => 2, 'title' => $name, 'items' => [], 'series' => []]);
             });
-            Audit::log('channel.create', (int) $user['id'], (int) $org['id'], $publicId);
-            return ['id' => $publicId];
-        });
+        } catch (Throwable $e) {
+            Db::run('DELETE FROM channels WHERE public_id = ?', [$publicId]);
+            throw $e;
+        }
+        Audit::log('channel.create', (int) $user['id'], (int) $org['id'], $publicId);
+        return ['id' => $publicId];
     }
 
     /** Removes a channel. Its files are moved aside, not erased, so it can be recovered. */
@@ -55,6 +62,8 @@ final class Channels
         if (($body['confirm_name'] ?? null) !== $channel['name']) {
             throw new ApiError('Type the channel name to confirm deletion.');
         }
+        // Delete DB row first so viewers lose access immediately before moving files to trash.
+        Db::run('DELETE FROM channels WHERE id = ?', [$channel['id']]);
         Orgs::withLock($channel['org_public_id'], static function (string $ws) use ($channel): void {
             $trash = "$ws/trash/{$channel['slug']}-" . time();
             if (!is_dir($trash)) {
@@ -66,7 +75,6 @@ final class Channels
                 }
             }
         });
-        Db::run('DELETE FROM channels WHERE id = ?', [$channel['id']]);
         Audit::log('channel.delete', (int) $user['id'], (int) $channel['org_id'], $channel['public_id']);
     }
 
@@ -78,6 +86,7 @@ final class Channels
             'name' => $c['name'],
             'visibility' => $c['visibility'],
             'review_state' => $c['review_state'],
+            'review_note' => $c['review_note'] ?? null,
             'role' => $c['role'],
             // Only people who may change sharing see the secret link.
             'share_key' => in_array('channel.settings', Orgs::PERMISSIONS[$c['role']], true) ? 't-' . $c['share_token'] : null,

@@ -40,10 +40,11 @@ final class Catalog
     }
 
     /** @return list<array<string,mixed>> */
-    public static function search(string $query = '', string $category = ''): array
+    public static function search(string $query = '', string $category = '', ?array $all = null): array
     {
         $words = preg_split('/\s+/', mb_strtolower(trim(mb_substr($query, 0, 100))), -1, PREG_SPLIT_NO_EMPTY) ?: [];
-        return array_values(array_filter(self::channels(), static function (array $c) use ($words, $category): bool {
+        $channels = $all ?? self::channels();
+        return array_values(array_filter($channels, static function (array $c) use ($words, $category): bool {
             if ($category !== '' && strcasecmp($c['category'], $category) !== 0) {
                 return false;
             }
@@ -63,7 +64,7 @@ final class Catalog
         $recent = $all;
         usort($recent, static fn (array $a, array $b) => $b['listed_at'] <=> $a['listed_at']);
         return [
-            'channels' => self::search((string) ($query['q'] ?? ''), (string) ($query['category'] ?? '')),
+            'channels' => self::search((string) ($query['q'] ?? ''), (string) ($query['category'] ?? ''), $all),
             'categories' => array_values(array_unique(array_filter(array_column($all, 'category')))),
             'featured' => array_values(array_column(array_filter($all, static fn (array $c) => $c['featured']), 'id')),
             'recent' => array_column(array_slice($recent, 0, 8), 'id'),

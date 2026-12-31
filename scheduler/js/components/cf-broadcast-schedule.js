@@ -1,178 +1,21 @@
 // cf-broadcast-schedule — the SCHEDULE tab: "Broadcast Schedule".
 //
 // The RESOLVED schedule of a channel (channels/<id>/schedule.json, written by
-// channels/publish.php): the actual episodes, continuity bumps and filler on
-// the clock, in Day / Week / Rundown form, with a "Scheduled Item" inspector,
-// and a published-vs-proposed comparison:
-//
-//   Published  = the live schedule.json (read directly, read-only).
-//   Proposed   = "Compile Preview": server/channel-admin.php `preview_schedule`
-//                runs the real publish.php against a throwaway copy of the
-//                channel's SAVED programming and returns the schedule it would
-//                write. Nothing live changes.
-//   Publish    = the existing `publish` action (real run), only offered once a
-//                preview has been compiled, with the exact window the preview
-//                used.
-//   History    = Published vs the previous publish (schedule.json.bak).
-//
-// All times are epoch milliseconds internally (anchor + relative seconds);
-// the timezone selector only changes how they are bucketed into days and
-// printed. The original Drive/live-playlist scheduler is untouched and lives
-// at ?view=legacy-schedule.
+// channels/publish.php). Pure model and render helpers live in
+// broadcast-schedule/*.js.
 
-import { baseComponentCSS, escapeHtml, toast, appMediaUrl } from "../utils.js";
+import { baseComponentCSS, escapeHtml, toast } from "../utils.js";
 import { channelAdminApi, scheduleFileApi } from "../admin-api.js";
 import { TOPICS, publish, subscribe } from "../../../js/bus.js";
-import { icon, uiKitCSS, thumbHtml, swatchStyle } from "./ui-kit.js";
-
-const DAY_MS = 86400000;
-const WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const WEEK_HOUR_PX = 40;
-
-// ---------- timezone-aware helpers (Intl only; no library) ----------
-
-const dtfCache = new Map();
-function dtf(tz, opts, key) {
-  const k = `${tz}|${key}`;
-  if (!dtfCache.has(k)) dtfCache.set(k, new Intl.DateTimeFormat("en-US", { timeZone: tz, ...opts }));
-  return dtfCache.get(k);
-}
-
-function tzParts(ms, tz) {
-  const p = {};
-  for (const x of dtf(tz, { hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", weekday: "short" }, "parts").formatToParts(new Date(ms))) p[x.type] = x.value;
-  return { y: +p.year, m: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute, s: +p.second, wd: WD.indexOf(p.weekday) };
-}
-
-/** Epoch ms of local y-m-d h:mi in `tz` (handles DST by one correction pass). */
-function zonedEpoch(y, m, d, h, mi, tz) {
-  const want = Date.UTC(y, m - 1, d, h, mi);
-  let guess = want;
-  for (let i = 0; i < 2; i++) {
-    const p = tzParts(guess, tz);
-    guess = want - (Date.UTC(p.y, p.m - 1, p.d, p.h, p.mi, p.s) - guess);
-  }
-  return guess;
-}
-
-const dayStart = (ms, tz) => { const p = tzParts(ms, tz); return zonedEpoch(p.y, p.m, p.d, 0, 0, tz); };
-const addDays = (dayStartMs, n, tz) => { const p = tzParts(dayStartMs + 12 * 3600000, tz); return zonedEpoch(p.y, p.m, p.d + n, 0, 0, tz); };
-const weekIndex = (ms, tz) => { const p = tzParts(ms + 12 * 3600000, tz); return p.wd < 0 ? 0 : p.wd; };
-const mondayOf = (ms, tz) => addDays(dayStart(ms, tz), -weekIndex(dayStart(ms, tz), tz), tz);
-
-const fmtTime = (ms, tz) => dtf(tz, { hour: "numeric", minute: "2-digit" }, "time").format(new Date(ms));
-const fmtDayLong = (ms, tz) => dtf(tz, { weekday: "short", month: "short", day: "numeric", year: "numeric" }, "dayLong").format(new Date(ms));
-const fmtMD = (ms, tz) => dtf(tz, { month: "short", day: "numeric" }, "md").format(new Date(ms));
-const fmtDayMD = (ms, tz) => dtf(tz, { weekday: "short", month: "short", day: "numeric" }, "dmd").format(new Date(ms));
-const fmtStamp = (ms, tz) => `${fmtDayLong(ms, tz)} ${fmtTime(ms, tz)}`;
-const ymd = (ms, tz) => { const p = tzParts(ms, tz); return `${p.y}-${String(p.m).padStart(2, "0")}-${String(p.d).padStart(2, "0")}`; };
-
-function tzName(tz) {
-  try {
-    const parts = dtf(tz, { timeZoneName: "longGeneric" }, "long").formatToParts(new Date());
-    const long = parts.find((p) => p.type === "timeZoneName")?.value;
-    const short = dtf(tz, { timeZoneName: "shortGeneric" }, "short").formatToParts(new Date()).find((p) => p.type === "timeZoneName")?.value;
-    return long ? `${long}${short ? ` (${short})` : ""}` : tz;
-  } catch { return tz; }
-}
-function tzShort(tz, ms) {
-  try { return dtf(tz, { timeZoneName: "short" }, "abbr").formatToParts(new Date(ms)).find((p) => p.type === "timeZoneName")?.value || tz; } catch { return tz; }
-}
-
-function fmtClock(sec) {
-  const t = Math.max(0, Math.round(sec));
-  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
-  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function agoLabel(ms) {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.round(s / 60)} minute${Math.round(s / 60) === 1 ? "" : "s"} ago`;
-  return `${Math.round(s / 3600)} hour${Math.round(s / 3600) === 1 ? "" : "s"} ago`;
-}
-
-// ---------- schedule model ----------
-
-/** Thumbnail for a resolved item (YouTube id or Internet Archive identifier), when derivable. */
-function itemThumb(it) {
-  const src = it.source || {};
-  const yt = src.video_id || (String(it.id || "").startsWith("yt-") ? String(it.id).slice(3) : "");
-  if (yt && (src.provider === "youtube" || !src.provider)) return `https://i.ytimg.com/vi/${encodeURIComponent(yt)}/mqdefault.jpg`;
-  const ia = src.identifier || (src.page_url || "").match(/archive\.org\/details\/([^/?#]+)/)?.[1];
-  return ia ? `https://archive.org/services/img/${encodeURIComponent(ia)}` : "";
-}
-
-/** Flatten a schedule.json into absolute-time items and programs. */
-function buildModel(sched, anchorMs) {
-  const programs = (sched.programs || []).map((p) => ({
-    id: p.occurrence_id, blockId: p.block_id, title: p.title || p.series_title || "Program", seriesId: p.series_id, seriesTitle: p.series_title || p.title,
-    description: p.description, boundary: p.boundary_mode,
-    startMs: anchorMs + (p.start ?? p.nominal_start ?? 0) * 1000, endMs: anchorMs + (p.end ?? p.nominal_end ?? 0) * 1000,
-  })).sort((a, b) => a.startMs - b.startMs);
-  const progById = new Map(programs.map((p) => [p.id, p]));
-  const items = [];
-  const byId = new Map();
-  for (const b of sched.blocks || []) {
-    const base = anchorMs + (b.relative_start || 0) * 1000;
-    (b.items || []).forEach((it, i) => {
-      const o = {
-        key: `${b.block}:${i}`, type: it.type, id: it.id, raw: it,
-        startMs: base + (it.start || 0) * 1000, durationSec: it.duration || 0,
-        programId: it.program_id, program: progById.get(it.program_id) || null,
-      };
-      o.endMs = o.startMs + o.durationSec * 1000;
-      items.push(o);
-      if (it.type === "video" && !byId.has(it.id)) byId.set(it.id, o);
-    });
-  }
-  items.sort((a, b) => a.startMs - b.startMs);
-  for (const it of items) if (it.type === "continuity") it.nextItem = byId.get(it.raw.next_program_id) || null;
-  const first = items[0]?.startMs ?? anchorMs;
-  const last = items.length ? Math.max(...items.slice(-5).map((i) => i.endMs)) : anchorMs;
-  const w = sched._publish?.window;
-  return {
-    raw: sched, programs, items, anchorMs,
-    windowStart: w?.start ? Date.parse(w.start) : first,
-    windowEnd: w?.end ? Date.parse(w.end) : last,
-    generatedAt: sched._publish?.generated_at ? Date.parse(sched._publish.generated_at) : null,
-  };
-}
-
-const kindOf = (it) => (it.type === "video" ? "program" : it.type === "continuity" ? "bump" : "filler");
-const KIND_LABEL = { program: "Program", bump: "Channel Bump", filler: "Interstitial" };
-
-function itemTitle(it) {
-  if (it.type === "video") return it.program?.seriesTitle || it.raw.title || "Program";
-  if (it.type === "continuity") return "Channel Bump";
-  return it.raw.title || "Interstitial";
-}
-function itemSub(it) {
-  if (it.type === "video") return it.raw.title && it.raw.title !== itemTitle(it) ? it.raw.title : "";
-  if (it.type === "continuity") return it.nextItem ? `Up next: ${it.nextItem.raw.title || itemTitle(it.nextItem)}` : "Coming up…";
-  return it.raw.template || "";
-}
-
-/** Programs of A vs B aligned by start time -> rows + counts, over their overlapping window. */
-function compareModels(a, b) {
-  const lo = Math.max(a.windowStart, b.windowStart), hi = Math.min(a.windowEnd, b.windowEnd);
-  const firstEp = (m, p) => m.items.find((i) => i.programId === p.id && i.type === "video");
-  const epSig = (m, p) => m.items.filter((i) => i.programId === p.id && i.type === "video").map((i) => i.id).join("|");
-  const A = new Map(a.programs.filter((p) => p.startMs >= lo && p.startMs < hi).map((p) => [p.startMs, p]));
-  const B = new Map(b.programs.filter((p) => p.startMs >= lo && p.startMs < hi).map((p) => [p.startMs, p]));
-  const rows = [];
-  let unchanged = 0;
-  for (const t of [...new Set([...A.keys(), ...B.keys()])].sort((x, y) => x - y)) {
-    const pa = A.get(t), pb = B.get(t);
-    const same = pa && pb && pa.seriesId === pb.seriesId && pa.endMs === pb.endMs && epSig(a, pa) === epSig(b, pb);
-    if (same) { unchanged++; continue; }
-    rows.push({
-      t, kind: !pa ? "added" : !pb ? "removed" : "changed",
-      a: pa && { p: pa, ep: firstEp(a, pa) }, b: pb && { p: pb, ep: firstEp(b, pb) },
-    });
-  }
-  return { rows, unchanged, lo, hi };
-}
+import { icon, uiKitCSS, safeHttpUrl, wireImgFallback } from "./ui-kit.js";
+import {
+  DAY_MS, WEEK_HOUR_PX, tzParts, zonedEpoch, dayStart, addDays, mondayOf,
+  fmtDayLong, fmtMD, fmtDayMD, fmtStamp, ymd, tzName, agoLabel, buildModel, compareModels,
+} from "./broadcast-schedule/broadcast-schedule-model.js";
+import {
+  renderDayHtml, renderRundownHtml, renderWeekHtml, renderInspectorHtml,
+  renderCompareHtml, renderPublishDialogHtml,
+} from "./broadcast-schedule/broadcast-schedule-render.js";
 
 class CfBroadcastSchedule extends HTMLElement {
   constructor() {
@@ -196,11 +39,19 @@ class CfBroadcastSchedule extends HTMLElement {
     this._announcements = null;
     this._compiling = false;
     this._loadedAt = 0;
+    this._loadGen = 0;
+    this._annGen = 0;
+    this._prevGen = 0;
+    this._compileGen = 0;
   }
 
   connectedCallback() {
     this._ctl = new AbortController();
-    if (!this.shadowRoot) { this.attachShadow({ mode: "open" }); this._render(); }
+    if (!this.shadowRoot) {
+      this.attachShadow({ mode: "open" });
+      this._render();
+      wireImgFallback(this.shadowRoot);
+    }
     // Come back to a stale view -> refresh the live schedule (cheap static read).
     subscribe(TOPICS.APP_VIEW_STATE, ({ data }) => {
       if (data?.view === "schedule" && this._chId && Date.now() - this._loadedAt > 60000) this._loadChannel(this._chId, { keepProposal: true });
@@ -235,23 +86,30 @@ class CfBroadcastSchedule extends HTMLElement {
   }
 
   async _loadChannel(id, { keepProposal = false } = {}) {
+    const gen = ++this._loadGen;
+    this._annGen++;
+    this._prevGen++;
+    this._compileGen++;
     this._chId = id;
     this._loading = true;
     this._error = null;
-    this._renderAll();
-    try {
-      const [sched, meta] = await Promise.all([scheduleFileApi.schedule(id), scheduleFileApi.meta(id).catch(() => ({}))]);
-      const anchor = Date.parse(meta?.anchor || "") || Date.parse(sched?._publish?.window?.start || "") || 0;
-      this._pub = buildModel(sched, anchor);
-      this._loadedAt = Date.now();
-    } catch (e) {
-      this._pub = null;
-      this._error = e.message;
-    }
+    this._compiling = false;
     if (!keepProposal) { this._prop = null; this._propMeta = null; this._viewVer = "published"; this._cmpMode = "preview"; }
     this._prev = undefined;
     this._announcements = null;
     this._selKey = null;
+    this._renderAll();
+    try {
+      const [sched, meta] = await Promise.all([scheduleFileApi.schedule(id), scheduleFileApi.meta(id).catch(() => ({}))]);
+      if (gen !== this._loadGen) return;
+      const anchor = Date.parse(meta?.anchor || "") || Date.parse(sched?._publish?.window?.start || "") || 0;
+      this._pub = buildModel(sched, anchor);
+      this._loadedAt = Date.now();
+    } catch (e) {
+      if (gen !== this._loadGen) return;
+      this._pub = null;
+      this._error = e.message;
+    }
     this._loading = false;
     // Land on today if the live window covers it; otherwise on the window's first day.
     const now = Date.now();
@@ -412,13 +270,14 @@ class CfBroadcastSchedule extends HTMLElement {
     const wk = mondayOf(this._focus, tz);
     const thisWk = mondayOf(Date.now(), tz);
     const preset = this._preset === "custom" ? "custom" : wk === thisWk ? (this._view !== "week" && dayStart(this._focus, tz) === todayStart ? "today" : "week") : wk === addDays(thisWk, 7, tz) ? "next" : "custom";
+    const WD_LABELS = ["Today", "This Week", "Next Week", "Custom Range"];
+    const PRESET_KEYS = ["today", "week", "next", "custom"];
     left.innerHTML = `
       <div class="left-body">
         <div class="lbl">Channel</div>
         <select class="ch-pick">${this._channels.map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === this._chId ? "selected" : ""}>${escapeHtml(c.name)}</option>`).join("")}</select>
         <div style="height:6px"></div>
-        ${[["today", "Today", "calendar"], ["week", "This Week", "calendar"], ["next", "Next Week", "calendar"], ["custom", "Custom Range", "calendar"]].map(([k, l, ic]) =>
-          `<button class="navitem ${preset === k ? "on" : ""}" data-preset="${k}">${icon(ic, 18)} ${l}</button>`).join("")}
+        ${PRESET_KEYS.map((k, i) => `<button class="navitem ${preset === k ? "on" : ""}" data-preset="${k}">${icon("calendar", 18)} ${WD_LABELS[i]}</button>`).join("")}
         ${preset === "custom" ? `<input type="date" class="custom-date" value="${ymd(this._focus, tz)}" style="margin:4px 0 0">` : ""}
         <div class="hr"></div>
         <h3>${icon("layers", 18)} Schedule Versions</h3>
@@ -453,8 +312,18 @@ class CfBroadcastSchedule extends HTMLElement {
     }));
     left.querySelectorAll("[data-cmp]").forEach((b) => b.addEventListener("click", async () => {
       this._cmpMode = b.dataset.cmp;
-      if (this._cmpMode === "history" && this._prev === undefined) {
-        try { const j = await scheduleFileApi.previousSchedule(this._chId); this._prev = j ? buildModel(j, Date.parse((await scheduleFileApi.meta(this._chId).catch(() => ({}))).anchor || "") || this._pub.anchorMs) : null; } catch { this._prev = null; }
+      if (this._cmpMode === "history" && this._prev === undefined && this._chId) {
+        const chId = this._chId;
+        const gen = ++this._prevGen;
+        try {
+          const j = await scheduleFileApi.previousSchedule(chId);
+          const meta = j ? await scheduleFileApi.meta(chId).catch(() => ({})) : {};
+          if (gen !== this._prevGen || chId !== this._chId) return;
+          this._prev = j ? buildModel(j, Date.parse(meta.anchor || "") || this._pub?.anchorMs || 0) : null;
+        } catch {
+          if (gen !== this._prevGen || chId !== this._chId) return;
+          this._prev = null;
+        }
       }
       this._renderLeft();
       this._renderCompare();
@@ -479,10 +348,11 @@ class CfBroadcastSchedule extends HTMLElement {
     const m = this._model();
     const tz = this._tz();
     if (this._loading) { main.innerHTML = `<div class="empty">Loading schedule…</div>`; return; }
-    if (this._error) { main.innerHTML = `<div class="error">Could not load the schedule: ${escapeHtml(this._error)}<br><span class="dim">Has this channel been published? See Programming → Preview &amp; publish.</span></div>`; return; }
+    if (this._error && !m) { main.innerHTML = `<div class="error">Could not load the schedule: ${escapeHtml(this._error)}<br><span class="dim">Has this channel been published? See Programming → Preview &amp; publish.</span></div>`; return; }
     const ds = dayStart(this._focus, tz);
     const wk = mondayOf(this._focus, tz);
     const wkEnd = addDays(wk, 6, tz);
+    const WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     main.innerHTML = `
       <div class="bar">
         <button class="icon prev" aria-label="Previous">${icon("left", 17)}</button>
@@ -500,17 +370,24 @@ class CfBroadcastSchedule extends HTMLElement {
       </div>
       ${this._view === "week" ? "" : `<div class="daystrip">${Array.from({ length: 7 }, (_, i) => { const d = addDays(wk, i, tz); return `<button data-day="${d}" class="${d === ds ? "on" : ""} ${d === dayStart(Date.now(), tz) ? "today" : ""}"><b>${WD[i]}</b><span>${escapeHtml(fmtMD(d + 3600000, tz))}</span></button>`; }).join("")}</div>`}
       <div class="body-slot" style="display:flex;flex-direction:column;flex:1;min-height:0"></div>`;
-    const bar = main;
-    bar.querySelector(".prev").addEventListener("click", () => this._shift(-1));
-    bar.querySelector(".next").addEventListener("click", () => this._shift(1));
-    bar.querySelector(".seg").addEventListener("click", (e) => { const b = e.target.closest("[data-v]"); if (b) { this._view = b.dataset.v; this._renderLeft(); this._renderMain(); this._scrollNow(); } });
-    bar.querySelector(".tzsel").addEventListener("change", (e) => { this._tzMode = e.target.value; this._renderAll(); this._scrollNow(); });
-    bar.querySelectorAll("[data-day]").forEach((b) => b.addEventListener("click", () => { this._focus = Number(b.dataset.day) + 3600000; this._preset = "auto"; this._renderLeft(); this._renderMain(); this._scrollNow(); }));
+    main.querySelector(".prev").addEventListener("click", () => this._shift(-1));
+    main.querySelector(".next").addEventListener("click", () => this._shift(1));
+    main.querySelector(".seg").addEventListener("click", (e) => { const b = e.target.closest("[data-v]"); if (b) { this._view = b.dataset.v; this._renderLeft(); this._renderMain(); this._scrollNow(); } });
+    main.querySelector(".tzsel").addEventListener("change", (e) => { this._tzMode = e.target.value; this._renderAll(); this._scrollNow(); });
+    main.querySelectorAll("[data-day]").forEach((b) => b.addEventListener("click", () => { this._focus = Number(b.dataset.day) + 3600000; this._preset = "auto"; this._renderLeft(); this._renderMain(); this._scrollNow(); }));
     const slot = main.querySelector(".body-slot");
     if (!m) { slot.innerHTML = `<div class="empty">Nothing to show.</div>`; return; }
-    if (this._view === "week") this._renderWeek(slot, m, tz, wk);
-    else if (this._view === "rundown") this._renderRundown(slot, m, tz, ds);
-    else this._renderDay(slot, m, tz, ds);
+    const now = Date.now();
+    if (this._view === "week") {
+      slot.innerHTML = renderWeekHtml(m, tz, wk, now, this._selKey);
+      slot.querySelector(".wgrid").addEventListener("click", (e) => { const b = e.target.closest(".wblk"); if (b?.dataset.key) this._select(b.dataset.key); });
+    } else if (this._view === "rundown") {
+      slot.innerHTML = renderRundownHtml(this._dayItems(m, ds, tz), m, this._viewVer, tz, now, this._selKey);
+      slot.querySelector("tbody")?.addEventListener("click", (e) => { const r = e.target.closest("tr"); if (r) this._select(r.dataset.key); });
+    } else {
+      slot.innerHTML = renderDayHtml(this._dayItems(m, ds, tz), m, this._viewVer, tz, now, this._selKey);
+      slot.querySelector(".sched-scroll").addEventListener("click", (e) => { const r = e.target.closest(".row"); if (r) this._select(r.dataset.key); });
+    }
   }
 
   _channelTz() { return this._channel()?.programming_blocks?.[0]?.recurrence?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; }
@@ -528,75 +405,6 @@ class CfBroadcastSchedule extends HTMLElement {
   _dayItems(m, ds, tz) {
     const de = addDays(ds, 1, tz);
     return m.items.filter((i) => i.startMs >= ds && i.startMs < de);
-  }
-
-  _emptyDay(m) {
-    return `<div class="empty">No schedule for this day.<br><span class="dim">The ${this._viewVer} schedule covers ${escapeHtml(fmtDayLong(m.windowStart, this._tz()))} – ${escapeHtml(fmtDayLong(m.windowEnd - 1, this._tz()))}.</span></div>`;
-  }
-
-  _cardHtml(it, tz, now, nowIdx) {
-    const kind = kindOf(it);
-    const onair = it.startMs <= now && now < it.endMs;
-    const past = it.endMs <= now;
-    const sel = it.key === this._selKey;
-    const title = itemTitle(it), sub = itemSub(it);
-    const style = kind === "program" ? swatchStyle(it.program?.seriesId || it.id) : "";
-    return `<div class="row ${onair ? "nowrow" : ""}" data-key="${it.key}">
-      <div class="t">${escapeHtml(fmtTime(it.startMs, tz))}</div>
-      <div class="card ${kind} ${sel ? "sel" : ""} ${past ? "past" : ""}" style="${style}">
-        ${kind === "program" ? thumbHtml(itemThumb(it.raw)) : `<span class="ico">${icon(kind === "bump" ? "megaphone" : "clapper", 22)}</span>`}
-        <div class="tx"><b>${onair ? `<span class="onair">ON AIR</span>` : ""}${escapeHtml(title)}</b>${sub ? `<span>${escapeHtml(sub)}</span>` : ""}</div>
-        <span class="dur">${fmtClock(it.durationSec)}</span>
-      </div></div>`;
-  }
-
-  _renderDay(slot, m, tz, ds) {
-    const items = this._dayItems(m, ds, tz);
-    const now = Date.now();
-    slot.innerHTML = `<div class="sched-scroll">${items.length ? items.map((it) => this._cardHtml(it, tz, now)).join("") : this._emptyDay(m)}</div>`;
-    slot.querySelector(".sched-scroll").addEventListener("click", (e) => {
-      const r = e.target.closest(".row");
-      if (r) this._select(r.dataset.key);
-    });
-  }
-
-  _renderRundown(slot, m, tz, ds) {
-    const items = this._dayItems(m, ds, tz);
-    const now = Date.now();
-    slot.innerHTML = items.length ? `<div class="sched-scroll" style="padding:0"><table class="rd">
-      <thead><tr><th>Start</th><th>Item</th><th>Series</th><th>Type</th><th>Duration</th><th>Status</th></tr></thead>
-      <tbody>${items.map((it) => {
-        const onair = it.startMs <= now && now < it.endMs;
-        const past = it.endMs <= now;
-        return `<tr data-key="${it.key}" class="${it.key === this._selKey ? "sel" : ""} ${onair ? "now" : ""} ${past ? "past" : ""}">
-          <td>${escapeHtml(fmtTime(it.startMs, tz))}</td><td>${escapeHtml(it.type === "video" ? it.raw.title || itemTitle(it) : itemTitle(it))}</td>
-          <td class="dim">${escapeHtml(it.program?.seriesTitle || "—")}</td><td>${KIND_LABEL[kindOf(it)]}</td><td>${fmtClock(it.durationSec)}</td>
-          <td>${onair ? `<span class="onair">ON AIR</span>` : past ? `<span class="dim">Aired</span>` : `<span class="pill" data-tone="approved">Scheduled</span>`}</td></tr>`;
-      }).join("")}</tbody></table></div>` : `<div class="sched-scroll">${this._emptyDay(m)}</div>`;
-    slot.querySelector("tbody")?.addEventListener("click", (e) => { const r = e.target.closest("tr"); if (r) this._select(r.dataset.key); });
-  }
-
-  _renderWeek(slot, m, tz, wk) {
-    const now = Date.now();
-    const days = Array.from({ length: 7 }, (_, i) => addDays(wk, i, tz));
-    const todayDs = dayStart(now, tz);
-    const cols = days.map((d) => {
-      const de = addDays(d, 1, tz);
-      return m.programs.filter((p) => p.endMs > d && p.startMs < de).map((p) => {
-        const s = Math.max(p.startMs, d), e = Math.min(p.endMs, de);
-        const top = ((s - d) / 3600000) * WEEK_HOUR_PX, h = Math.max(18, ((e - s) / 3600000) * WEEK_HOUR_PX - 2);
-        const firstVid = m.items.find((i) => i.programId === p.id && i.type === "video");
-        const key = firstVid?.key || "";
-        return `<div class="wblk ${key && key === this._selKey ? "sel" : ""}" data-key="${key}" style="${swatchStyle(p.seriesId)};top:${top + 1}px;height:${h}px" title="${escapeHtml(p.title)} · ${escapeHtml(fmtTime(p.startMs, tz))} – ${escapeHtml(fmtTime(p.endMs, tz))}"><b>${escapeHtml(p.seriesTitle || p.title)}</b>${h >= 32 ? `<span>${escapeHtml(fmtTime(p.startMs, tz))} – ${escapeHtml(fmtTime(p.endMs, tz))}</span>` : ""}</div>`;
-      }).join("");
-    });
-    slot.innerHTML = `<div class="weekwrap"><div class="wgrid">
-      <div class="corner"></div>
-      ${days.map((d, i) => `<div class="wh ${d === todayDs ? "today" : ""}"><b>${WD[i].toUpperCase()}</b><span>${escapeHtml(fmtMD(d + 3600000, tz))}</span></div>`).join("")}
-      <div class="wtimes" style="height:${24 * WEEK_HOUR_PX}px">${Array.from({ length: 24 }, (_, h) => h ? `<span style="top:${h * WEEK_HOUR_PX}px">${h % 12 || 12}:00 ${h < 12 ? "AM" : "PM"}</span>` : "").join("")}</div>
-      ${cols.map((html, i) => `<div class="wcol" style="height:${24 * WEEK_HOUR_PX}px">${html}${days[i] === todayDs ? `<div class="wnow" style="top:${((now - days[i]) / 3600000) * WEEK_HOUR_PX}px"></div>` : ""}</div>`).join("")}
-    </div></div>`;
-    slot.querySelector(".wgrid").addEventListener("click", (e) => { const b = e.target.closest(".wblk"); if (b?.dataset.key) this._select(b.dataset.key); });
   }
 
   _scrollNow() {
@@ -626,33 +434,15 @@ class CfBroadcastSchedule extends HTMLElement {
     const panel = this.shadowRoot.querySelector(".insp");
     const it = this._sel();
     const tz = this._tz();
-    if (!it) {
-      panel.innerHTML = `<div class="panel-head"><h2>${icon("calendar", 18)} Scheduled Item</h2></div><div class="empty">Select an item in the schedule to inspect it.</div>`;
-      return;
-    }
-    const m = this._model();
-    const kind = kindOf(it);
-    const src = it.raw.source || {};
-    const block = it.program ? this._channel()?.programming_blocks?.find((b) => b.id === it.program.blockId) : null;
-    const url = src.page_url || it.raw.source_url || src.url || "";
-    const title = itemTitle(it);
-    const sub = it.type === "video" ? it.raw.title : itemSub(it);
-    panel.innerHTML = `
-      <div class="panel-head"><h2>${icon("calendar", 18)} Scheduled Item</h2></div>
-      <div class="insp-top">
-        ${kind === "program"
-          ? `<div class="pic" data-open="${escapeHtml(url)}">${thumbHtml(itemThumb(it.raw))}${url ? `<div class="play"><span>${icon("play", 22)}</span></div>` : ""}</div>`
-          : `<div class="pic bumpic">${icon(kind === "bump" ? "megaphone" : "clapper", 44)}</div>`}
-        <div style="min-width:0">
-          <h3>${escapeHtml(title)}</h3>
-          ${sub ? `<div class="ep">${escapeHtml(sub)}</div>` : ""}
-          <div class="meta">${icon("clock", 15)} ${fmtClock(it.durationSec)}</div>
-          <span class="pill" data-tone="${kind === "program" ? "good" : "accent"}">${kind === "program" ? icon("check", 13) : ""} ${KIND_LABEL[kind]}</span>
-        </div>
-      </div>
-      <div class="tabs pill-tabs insp-tabs">${[["details", "Details"], ["block", "Programming Block"], ["assets", "Assets"], ["continuity", "Continuity"]].map(([k, l]) => `<button data-tab="${k}" class="${this._tab === k ? "on" : ""}">${l}</button>`).join("")}</div>
-      <div class="insp-body">${this._inspectorTab(it, m, tz, block, url)}</div>`;
-    panel.querySelector(".pic[data-open]")?.addEventListener("click", (e) => { const u = e.currentTarget.dataset.open; if (u) window.open(u, "_blank", "noopener"); });
+    const src = it?.raw.source || {};
+    const block = it?.program ? this._channel()?.programming_blocks?.find((b) => b.id === it.program.blockId) : null;
+    const rawUrl = it ? (src.page_url || it.raw.source_url || src.url || "") : "";
+    panel.innerHTML = renderInspectorHtml(it, tz, block, rawUrl, this._tab, this._channel(), this._announcements);
+    if (!it) return;
+    panel.querySelector(".pic[data-open]")?.addEventListener("click", (e) => {
+      const u = safeHttpUrl(e.currentTarget.dataset.open);
+      if (u) window.open(u, "_blank", "noopener");
+    });
     panel.querySelector(".insp-tabs").addEventListener("click", (e) => {
       const b = e.target.closest("[data-tab]");
       if (!b) return;
@@ -670,51 +460,17 @@ class CfBroadcastSchedule extends HTMLElement {
     }));
   }
 
-  _inspectorTab(it, m, tz, block, url) {
-    const src = it.raw.source || {};
-    const kind = kindOf(it);
-    if (this._tab === "block") {
-      if (!it.program) return `<div class="empty">This item isn't part of a programming block.</div>`;
-      const rec = block?.recurrence || {};
-      return `<div class="kv">
-        <div>Block</div><div>${escapeHtml(it.program.title)}</div>
-        <div>Block id</div><div>${escapeHtml(it.program.blockId || "—")}</div>
-        <div>Airs</div><div>${block ? `${escapeHtml(rec.frequency || "daily")} at ${escapeHtml(rec.time || "")} ${escapeHtml(rec.timezone || "")}${rec.weekday ? ` (${escapeHtml(rec.weekday)})` : ""}` : "<span class=dim>Block no longer in programming.json</span>"}</div>
-        <div>Slot</div><div>${escapeHtml(fmtStamp(it.program.startMs, tz))} – ${escapeHtml(fmtTime(it.program.endMs, tz))}</div>
-        <div>Duration</div><div>${block ? fmtClock(block.duration) : fmtClock((it.program.endMs - it.program.startMs) / 1000)}</div>
-        <div>Packing</div><div>${block?.packing?.enabled ? escapeHtml(`${block.packing.mode || "sequential"} · on unfit: ${block.packing.on_unfit || "defer"}`) : "Single episode"}</div>
-        <div>Boundary</div><div>${escapeHtml(it.program.boundary || block?.boundary?.mode || "hard")}</div>
-      </div><div style="margin-top:12px"><button class="outline" data-open-block>${icon("external", 15)} Open in Programming</button></div>`;
-    }
-    if (this._tab === "assets") {
-      const rows = [["Media URL", it.raw.media_url], ["Source page", url], ["Provider", src.provider], ["Identifier", src.video_id || src.identifier], ["Channel", src.channel_title], ["License", src.license], ["Format", src.format], ["Availability", src.availability]].filter(([, v]) => v);
-      return rows.length ? `<div class="kv">${rows.map(([k, v]) => `<div>${k}</div><div>${/^https?:/.test(String(v)) ? `<a href="${escapeHtml(v)}" target="_blank" rel="noopener">${escapeHtml(v)}</a>` : escapeHtml(String(v))}</div>`).join("")}</div>`
-        : `<div class="empty">${kind === "bump" ? "Bumps are rendered live from the channel's continuity theme — no media asset." : "No asset details recorded."}</div>`;
-    }
-    if (this._tab === "continuity") {
-      if (!this._announcements) return `<div class="empty">Loading announcements…</div>`;
-      const pid = it.programId;
-      const nextProgId = it.type === "continuity" ? it.nextItem?.programId : null;
-      const hits = this._announcements.filter((a) => a.toProgramId === pid || a.fromProgramId === pid || (nextProgId && a.toProgramId === nextProgId));
-      return `${it.type === "continuity" ? `<div class="kv"><div>Template</div><div>${escapeHtml(it.raw.template || "—")}</div><div>Up next</div><div>${escapeHtml(it.nextItem?.raw.title || "—")}</div></div>` : ""}
-        ${hits.length ? hits.map((a) => `<div class="annrow"><span class="pill" data-tone="${a.status === "ready" ? "good" : "neutral"}">${escapeHtml(a.type || "")}</span> <span class="dim">${escapeHtml(a.status || "")}${a.duration ? ` · ${Number(a.duration).toFixed(1)}s` : ""}</span><div style="margin-top:6px">${escapeHtml(a.text || "")}</div>${a.audio ? `<audio controls preload="none" src="${escapeHtml(appMediaUrl(a.audio))}"></audio>` : ""}</div>`).join("")
-          : `<div class="empty">No AI announcement is attached to this slot.<br><span class="dim">Configure the announcer in Programming → ⋯ → Continuity announcer.</span></div>`}`;
-    }
-    // details
-    return `<div class="kv">
-      <div>Start Time</div><div>${escapeHtml(fmtStamp(it.startMs, tz))} (${escapeHtml(tzShort(tz, it.startMs))})</div>
-      <div>End Time</div><div>${escapeHtml(fmtTime(it.endMs, tz))} (${escapeHtml(tzShort(tz, it.endMs))})</div>
-      <div>Type</div><div>${KIND_LABEL[kind]}</div>
-      ${it.program ? `<div>Series</div><div><button class="link" data-open-series>${escapeHtml(it.program.seriesTitle || it.program.title)}</button> ${icon("external", 13)}</div>` : ""}
-      ${it.type === "video" ? `<div>Episode</div><div>${escapeHtml(it.raw.title || it.id)}</div>` : ""}
-      ${url ? `<div>Source</div><div><a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(src.provider || "source")} ${icon("external", 13)}</a></div>` : ""}
-      <div>Duration</div><div>${fmtClock(it.durationSec)}</div>
-      ${it.program ? `<div>Generated From</div><div><button class="link" data-open-block>${escapeHtml(it.program.blockId ? `Block: ${it.program.title}` : it.program.title)}</button> ${icon("external", 13)}<div class="dim" style="font-size:12px">${(() => { const b = this._channel()?.programming_blocks?.find((x) => x.id === it.program.blockId); return b ? `${escapeHtml(b.recurrence?.frequency || "")} · ${escapeHtml(b.recurrence?.time || "")} · ${b.packing?.enabled ? "packed" : "single episode"}` : ""; })()}</div></div>` : ""}
-    </div>`;
-  }
-
   async _loadAnnouncements() {
-    try { this._announcements = await scheduleFileApi.announcements(this._chId); } catch { this._announcements = []; }
+    const chId = this._chId;
+    const gen = ++this._annGen;
+    try {
+      const data = await scheduleFileApi.announcements(chId);
+      if (gen !== this._annGen || chId !== this._chId) return;
+      this._announcements = data;
+    } catch {
+      if (gen !== this._annGen || chId !== this._chId) return;
+      this._announcements = [];
+    }
     if (this._tab === "continuity") this._renderInspector();
   }
 
@@ -722,44 +478,20 @@ class CfBroadcastSchedule extends HTMLElement {
 
   _compareSides() {
     if (this._cmpMode === "history") return this._prev ? { a: this._prev, b: this._pub, la: "Previous publish", lb: "Published (Live)", title: "Change History", sub: "What the last publish changed versus the schedule it replaced." } : null;
-    return this._prop ? { a: this._pub, b: this._prop, la: "Published (Live)", lb: "Proposed (Preview)", title: "Schedule Changes (Preview)", sub: "Compare the published schedule with the proposed changes." } : null;
-  }
-
-  _cellHtml(side, tz) {
-    if (!side) return `<span class="dim">— none —</span>`;
-    return `<div class="cell">${thumbHtml(side.ep ? itemThumb(side.ep.raw) : "")}<div style="min-width:0"><b>${escapeHtml(side.p.seriesTitle || side.p.title)}</b><span>${escapeHtml(side.ep?.raw.title || "")}</span></div></div>`;
+    return this._prop ? { a: this._pub, b: this._prop, la: "Published (Live)", lb: "Proposed (Preview)", title: "Schedule Changes (Preview)", sub: this._pub ? "Compare the published schedule with the proposed changes." : "No live schedule yet — all compiled slots will be added." } : null;
   }
 
   _renderCompare() {
     const panel = this.shadowRoot.querySelector(".cmp");
-    const tz = this._tz();
-    const sides = this._compareSides();
-    const head = (title, sub, pills = "") => `<div class="cmp-head">${icon("swap", 24)}<div><h2>${title}</h2><p>${sub}</p></div><div class="pills">${pills}</div></div>`;
-    const compiling = this._compiling;
-    const foot = `<div class="cmp-foot">${icon("info", 17)} <span>No changes are applied until you publish the proposed schedule.</span><span class="spacer"></span>
-      <button class="outline compile" ${compiling || !this._chId ? "disabled" : ""}>${icon("play", 15)} ${compiling ? "Compiling…" : "Compile Preview"}</button>
-      <button class="primary publish" ${this._prop && !compiling ? "" : "disabled"} title="${this._prop ? "" : "Compile a preview first"}">${icon("cloudUp", 16)} Publish Schedule…</button></div>`;
-    if (!sides) {
-      const msg = this._cmpMode === "history"
-        ? (this._prev === undefined ? "Loading previous publish…" : "There is no previous publish on record (schedule.json.bak) for this channel.")
-        : "No proposed schedule yet. Compile a preview to see how the saved programming would change the live schedule.";
-      panel.innerHTML = `${head(this._cmpMode === "history" ? "Change History" : "Schedule Changes (Preview)", this._cmpMode === "history" ? "Compare the previous publish with the live schedule." : "Compare the published schedule with the proposed changes.")}
-        <div class="empty" style="padding:18px">${escapeHtml(msg)}</div>${foot}`;
-    } else {
-      const cmp = compareModels(sides.a, sides.b);
-      const rows = cmp.rows.slice(0, 200);
-      panel.innerHTML = `${head(sides.title, sides.sub, `<span class="pill" data-tone="accent">${cmp.rows.length} change${cmp.rows.length === 1 ? "" : "s"}</span><span class="pill">${cmp.unchanged} unchanged</span>`)}
-        <div class="cmp-table">${rows.length ? `<table><thead><tr><th style="width:190px">Time</th><th>${sides.la}</th><th>${sides.lb}</th></tr></thead><tbody>
-          ${rows.map((r) => `<tr class="${r.kind}"><td><span style="display:inline-flex;gap:9px;align-items:center">${icon(r.kind === "added" ? "plus" : r.kind === "removed" ? "x" : "swap", 15)}<span>${escapeHtml(fmtDayMD(r.t, tz))}<br><span class="dim">${escapeHtml(fmtTime(r.t, tz))} – ${escapeHtml(fmtTime((r.b || r.a).p.endMs, tz))}</span></span></span></td><td>${this._cellHtml(r.a, tz)}</td><td>${this._cellHtml(r.b, tz)}</td></tr>`).join("")}
-        </tbody></table>` : `<div class="empty" style="padding:18px">No differences in the overlapping window (${escapeHtml(fmtMD(cmp.lo, tz))} – ${escapeHtml(fmtMD(cmp.hi - 1, tz))}).</div>`}</div>
-        ${cmp.rows.length > rows.length ? `<div class="cmp-foot dim">Showing the first ${rows.length} of ${cmp.rows.length} changes.</div>` : ""}${foot}`;
-    }
+    panel.innerHTML = renderCompareHtml(this._compareSides(), this._cmpMode, this._prev, !!this._prop, this._compiling, this._chId, this._tz());
     panel.querySelector(".compile").addEventListener("click", () => this._compile());
     panel.querySelector(".publish").addEventListener("click", () => this._openPublish());
   }
 
   async _compile() {
     if (!this._chId || this._compiling) return;
+    const chId = this._chId;
+    const gen = ++this._compileGen;
     const tz = this._channelTz();
     const published = this._pub;
     const days = published ? Math.max(1, Math.round((published.windowEnd - published.windowStart) / DAY_MS)) : 14;
@@ -767,15 +499,18 @@ class CfBroadcastSchedule extends HTMLElement {
     this._compiling = true;
     this._renderCompare();
     try {
-      const r = await channelAdminApi.previewSchedule(this._chId, params);
+      const r = await channelAdminApi.previewSchedule(chId, params);
+      if (gen !== this._compileGen || chId !== this._chId) return;
       if (r.exitCode !== 0 || !r.schedule) throw new Error((r.stderr || r.stdout || "Compile failed").trim().split("\n").slice(-3).join(" "));
-      const meta = await scheduleFileApi.meta(this._chId).catch(() => ({}));
+      const meta = await scheduleFileApi.meta(chId).catch(() => ({}));
+      if (gen !== this._compileGen || chId !== this._chId) return;
       this._prop = buildModel(r.schedule, Date.parse(r.schedule._publish?.window?.start || "") || Date.parse(meta.anchor || "") || published?.anchorMs || 0);
       this._propMeta = { at: Date.now(), params };
       this._cmpMode = "preview";
       const n = compareModels(this._pub, this._prop);
       toast(`Preview compiled: ${n.rows.length} change${n.rows.length === 1 ? "" : "s"}, ${n.unchanged} unchanged.`, "good");
     } catch (e) {
+      if (gen !== this._compileGen || chId !== this._chId) return;
       toast(e.message, "danger");
     }
     this._compiling = false;
@@ -786,22 +521,10 @@ class CfBroadcastSchedule extends HTMLElement {
   _openPublish() {
     if (!this._prop) return;
     const c = this._channel();
-    const tz = this._tz();
-    const n = compareModels(this._pub, this._prop);
     const p = this._propMeta.params;
     const dlg = this.shadowRoot.querySelector(".pub-dlg");
     dlg.style.width = "min(560px,94vw)";
-    dlg.innerHTML = `
-      <div class="dlg-head"><h2>Publish schedule — ${escapeHtml(c.name)}</h2><button class="icon close" aria-label="Close">${icon("x", 17)}</button></div>
-      <div class="dlg-body">
-        <p style="margin-top:0">This runs <code>channels/publish.php</code> for real and <b>overwrites the live <code>schedule.json</code></b> (the previous one is kept as <code>.bak</code>). Players pick up the new schedule on their next load.</p>
-        <div class="kv">
-          <div>Window</div><div>${escapeHtml(fmtMD(this._prop.windowStart, tz))} – ${escapeHtml(fmtMD(this._prop.windowEnd - 1, tz))} (${p.days} days from ${escapeHtml(p.window_start)}, ${escapeHtml(p.window_timezone)})</div>
-          <div>Changes</div><div>${n.rows.length} changed program slot${n.rows.length === 1 ? "" : "s"}, ${n.unchanged} unchanged</div>
-        </div>
-        <div class="actions-row" style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="cancel">Cancel</button><button class="primary go">${icon("cloudUp", 16)} Publish now</button></div>
-        <pre class="output hidden"></pre>
-      </div>`;
+    dlg.innerHTML = renderPublishDialogHtml(c.name, this._prop, this._pub, p, this._tz());
     dlg.querySelector(".close").addEventListener("click", () => dlg.close());
     dlg.querySelector(".cancel").addEventListener("click", () => dlg.close());
     dlg.querySelector(".go").addEventListener("click", async (e) => {

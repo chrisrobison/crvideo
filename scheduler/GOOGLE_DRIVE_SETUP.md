@@ -83,9 +83,9 @@ Pasting `https://drive.google.com/drive/folders/<id>` (a link to a folder
 someone else shared with you, like a team's "reels" folder) works the same
 way here as it does for the main folder.
 
-## 7. (Optional) Broadcast a Drive folder 24/7 — `channel.html`
+## 7. (Optional) Broadcast a Drive folder 24/7 — `legacy/channel.html`
 
-`../channel.html` (repo root, alongside `sync-player.html`) turns a Drive
+`../legacy/channel.html` (alongside `legacy/sync-player.html`) turns a Drive
 folder straight into an unattended 24/7 channel — no `playlist.json`, no
 sign-in, no scheduler UI involved. It:
 
@@ -101,7 +101,7 @@ sign-in, no scheduler UI involved. It:
   time-of-day, not a one-off run through today's date.
 - On load (and on every reconnect), computes "now" in a fixed timezone
   (`America/Los_Angeles` by default) and jumps straight to the correct
-  offset into the correct video, the same way `sync-player.html` does for
+  offset into the correct video, the same way `legacy/sync-player.html` does for
   `playlist.json` — so anyone opening the page mid-video joins in progress,
   like a real broadcast channel.
 - Re-lists the folder every 5 minutes, so dropping in a replacement file
@@ -111,7 +111,7 @@ sign-in, no scheduler UI involved. It:
 Everything else in CURTV Admin assumes a human is at the keyboard to click
 "Connect Google Drive," and that sign-in's access token expires roughly
 hourly. A 24/7 channel has nobody there to re-authenticate. Instead,
-`channel.html` uses a Google **API key** (no sign-in, doesn't expire) against
+`legacy/channel.html` uses a Google **API key** (no sign-in, doesn't expire) against
 a folder that's shared **"Anyone with the link"** — exactly how you'd share
 a folder for this purpose anyway.
 
@@ -121,8 +121,8 @@ a folder for this purpose anyway.
    - **API restrictions** → Restrict key → check **Google Drive API** only.
    - **Application restrictions** → **Websites** → add the origin(s) you'll
      host this page on (e.g. `https://cdr2.com/*`).
-3. Give the key to `scheduler/js/drive-key.php` (a tiny PHP endpoint that
-   serves it as an ES module at request time — `channel.html` imports from
+3. Give the key to `legacy/drive-key.php` (a tiny PHP endpoint that
+   serves it as an ES module at request time — `legacy/channel.html` imports from
    there, not from a committed file), one of:
    - the `GOOGLE_DRIVE_API_KEY` environment variable, or
    - an untracked `scheduler/drive-config.local.php` (gitignored) returning:
@@ -144,10 +144,9 @@ fine too, it only needs to be link-readable.)
 
 ### Using it
 ```
-https://your-domain/crvideo/channel.html?folder=<DRIVE_FOLDER_ID>&tz=America/Los_Angeles
+https://your-domain/crvideo/legacy/channel.html?folder=<DRIVE_FOLDER_ID>&tz=America/Los_Angeles
 ```
-- `folder` — Drive folder ID (defaults to the folder this was built for if
-  omitted).
+- `folder` — required Drive folder ID.
 - `tz` — any IANA timezone name (defaults to `America/Los_Angeles`).
 - `debug` — shows a live overlay: current slot, computed offset, actual
   player position, and any files whose names didn't match a time range.
@@ -167,8 +166,8 @@ shot or rejects it outright — meaning a single page load (or reload, or
 reconnect) from **one viewer** can trip `downloadQuotaExceeded`, no sustained
 traffic required.
 
-To avoid this, `channel.html` prefers a **chunked player**
-(`scheduler/js/chunked-drive-player.js` + `mp4box.js`) that reads a
+To avoid this, `legacy/channel.html` prefers a **chunked player**
+(`legacy/chunked-drive-player.js` + `legacy/mp4box.js`) that reads a
 *fragmented* MP4 (`moov` containing `mvex`, followed by `moof`+`mdat` pairs)
 and feeds it into a `<video>` via MediaSource Extensions using only small,
 explicitly-bounded Range requests (a few MB at a time) — every request has a

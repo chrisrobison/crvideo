@@ -18,6 +18,7 @@ import { escapeHtml, toast } from "../../utils.js";
 import { studioStore as store, changeOf } from "./bump-studio-store.js";
 import { TOPICS, subscribe } from "../../../../js/bus.js";
 import { studioCSS, icons, makeThumb, mediaUrl } from "./studio-ui.js";
+import { safeCssColor } from "../ui-kit.js";
 import { effectiveDuration, bumpDuration } from "./bump-model.js";
 import {
   RECURRENCES, RECURRENCE_LABELS, BUMP_RULE_PERIODS, formatOffset, offsetToInput, parseOffsetInput,
@@ -256,13 +257,23 @@ class BumpScheduleWorkspace extends HTMLElement {
     this._subs = new AbortController();
     const signal = this._subs.signal;
     subscribe(TOPICS.STUDIO_CHANGED, (msg) => this._onChange(changeOf(msg)), { signal });
+    subscribe(TOPICS.APP_VIEW_STATE, ({ data }) => this._syncTimer(data?.view), { retained: true, signal });
     window.addEventListener("beforeunload", this._onUnload, { signal });
-    this._timer = setInterval(() => this._tick(), 1000);
+  }
+
+  _syncTimer(view) {
+    if (view === "bumps") {
+      if (!this._timer) this._timer = setInterval(() => this._tick(), 1000);
+    } else if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = 0;
+    }
   }
 
   disconnectedCallback() {
     this._subs?.abort();
     clearInterval(this._timer);
+    this._timer = 0;
   }
 
   // ---------- state ----------
@@ -393,7 +404,9 @@ class BumpScheduleWorkspace extends HTMLElement {
     const bg = bump?.background || {};
     if (!bump || bg.type === "color" || !bg.url) {
       const d = document.createElement("div");
-      d.style.cssText = `width:100%;height:100%;background:${bump ? (bg.color || "#14213d") : "var(--panel-3)"}`;
+      d.style.width = "100%";
+      d.style.height = "100%";
+      d.style.background = bump ? safeCssColor(bg.color, "#14213d") : "var(--panel-3)";
       return d;
     }
     const k = `${key}:${bump.id}:${bg.type}:${bg.url}`;
@@ -422,9 +435,10 @@ class BumpScheduleWorkspace extends HTMLElement {
     list.innerHTML = channels.map((c) => {
       const sel = c.id === this._channelId;
       const n = (c.rules || []).length;
-      const logo = c.logo
-        ? `<span class="badge-logo"><img src="${escapeHtml(mediaUrl(c.logo))}" alt=""></span>`
-        : `<span class="badge-logo" style="background:${escapeHtml(c.accent || "var(--panel-3)")}">${escapeHtml(channelInitials(c.name))}</span>`;
+      const logoUrl = c.logo ? mediaUrl(c.logo) : "";
+      const logo = logoUrl
+        ? `<span class="badge-logo"><img src="${escapeHtml(logoUrl)}" alt=""></span>`
+        : `<span class="badge-logo" style="background:${escapeHtml(safeCssColor(c.accent, "var(--panel-3)"))}">${escapeHtml(channelInitials(c.name))}</span>`;
       return `<li role="option" data-id="${escapeHtml(c.id)}" aria-selected="${sel}" tabindex="${sel ? 0 : -1}">
         ${logo}
         <div><div class="ch-name">${escapeHtml(c.name)}</div>

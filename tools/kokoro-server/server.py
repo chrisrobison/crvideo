@@ -43,6 +43,7 @@ See README.md for full deployment notes (local vs. remote).
 from __future__ import annotations
 
 import argparse
+import hmac
 import io
 import json
 import logging
@@ -283,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         header = self.headers.get("Authorization", "")
         expected = f"Bearer {token}"
-        if header != expected:
+        if not hmac.compare_digest(header, expected):
             self._error(401, "Missing or invalid Authorization bearer token")
             return False
         return True
@@ -324,6 +325,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             content_length = int(content_length_header)
         except ValueError:
+            self._error(400, "Invalid Content-Length")
+            return
+        if content_length < 0:
             self._error(400, "Invalid Content-Length")
             return
         if content_length > config.max_request_bytes:
